@@ -63,7 +63,9 @@ def main():
     args = parser.parse_args()
 
     shutil.rmtree(args.cache_dir, ignore_errors=True)
-    prompt = "SSD prompt cache benchmark. " * args.repeat
+    # Newline framing avoids retokenizing the final prompt token when the
+    # strict-prefix request appends its suffix.
+    prompt = ("SSD prompt cache benchmark.\n" * args.repeat).rstrip("\n")
     process = start(args)
     try:
         capture = completion(args, prompt)
@@ -76,8 +78,13 @@ def main():
 
     process = start(args)
     try:
-        strict_prefix_restore = completion(args, prompt + " continuation")
-        exact_tip_fallback = completion(args, prompt)
+        # Text concatenation can retokenize the final piece.  Feed an explicit
+        # token suffix so this request is guaranteed to retain the snapshot's
+        # exact token prefix.
+        prefix_tokens = request(args.port, "/tokenize", {"content": prompt, "add_special": True})["tokens"]
+        suffix_tokens = request(args.port, "/tokenize", {"content": "\ncontinuation"})["tokens"]
+        strict_prefix_restore = completion(args, prefix_tokens + suffix_tokens)
+        exact_tip_fallback = completion(args, prefix_tokens)
         metrics = request(args.port, "/metrics")
     finally:
         process.terminate()

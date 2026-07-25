@@ -1651,6 +1651,10 @@ private:
                 const int n_ram = prompt_cache ? prompt_cache->best_prefix_length(task.tokens) : 0;
                 const bool use_ssd = ssd && server_ssd_cache_should_restore(
                     n_active, n_ram, ssd.n_tokens, params_base.cache_ssd_prefix_advantage);
+                if (ssd) {
+                    SRV_TRC("SSD candidate: n_ssd = %u, n_active = %d, n_ram = %d, advantage = %d, selected = %d\n",
+                            ssd.n_tokens, n_active, n_ram, params_base.cache_ssd_prefix_advantage, use_ssd);
+                }
 
                 if (use_ssd) {
                     const auto text_tokens = task.tokens.get_text_tokens();
