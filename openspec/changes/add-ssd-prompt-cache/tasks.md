@@ -1,0 +1,45 @@
+## 1. Configuration and cache identity
+
+- [ ] 1.1 Add the SSD cache directory, MiB limit, and fixed SSD prefix-advantage server parameters, defaulting the advantage to the configured batch size, with validation, environment variables, and server documentation.
+- [ ] 1.2 Define the snapshot file format, cache-format version, compatibility record, and owner-only cache directory setup.
+- [ ] 1.3 Implement cheap model-file identity and adapter-stack fingerprint construction without making the llama.cpp build commit a compatibility gate.
+- [ ] 1.4 Add a domain-separated cryptographic 128-bit prefix-digest utility and tests for incremental request-prefix hashing.
+
+## 2. Persistent snapshot storage
+
+- [ ] 2.1 Create dedicated SSD cache modules with metadata-only `lookup` and stable-state `enter` interfaces, keeping storage, hashing, lineage, policy, recovery, and filesystem access private to those modules.
+- [ ] 2.2 Implement immutable snapshot metadata, parent links, exact-prefix deduplication, startup scanning, and metadata-only lookup indexes.
+- [ ] 2.3 Implement temporary payload creation, integrity verification, synchronization, atomic publication, and cleanup of incomplete or corrupt entries.
+- [ ] 2.4 Implement bounded writable-mmap state capture with a portable bounded-buffer fallback and a bounded asynchronous commit path.
+- [ ] 2.5 Persist and restore target, draft, and speculative sequence state, rejecting compatibility mismatches and failed restores safely.
+
+## 3. Admission, lineage, and eviction
+
+- [ ] 3.1 Track exact-prefix lineage parentage and payload-independent ancestry metadata across insertions, evictions, and restart recovery.
+- [ ] 3.2 Implement candidate preflight, duplicate suppression, the prefix-advantage interval guard relative to the deepest retained or in-flight ancestor, capacity reservation, and one-use marginal-benefit admission without querying state size or serializing rejected candidates.
+- [ ] 3.3 Implement GreedyDual-Size-Frequency-like aging, marginal fallback benefit accounting, and localized priority updates after lineage changes.
+
+## 4. Server lifecycle and source selection
+
+- [ ] 4.1 Invoke SSD `enter` for stable text slot state at the end of successful post-decode processing, including active long-lived slots.
+- [ ] 4.2 Exclude multimodal states and ensure candidate identity reflects the prefix actually evaluated in KV state.
+- [ ] 4.3 Refactor RAM prompt-cache probing so active-slot, RAM, and SSD candidates can be compared without consuming or loading them.
+- [ ] 4.4 Select SSD only when its reusable prefix exceeds the best active/RAM candidate by the configured token advantage, apply active/RAM/SSD tie-breaking, and restore only the winner.
+- [ ] 4.5 Implement strict-prefix SSD restore and the exact-tip fallback that preserves the final-token logits requirement without general rollback checkpoint persistence.
+
+## 5. Observability and resilience
+
+- [ ] 5.1 Add SSD cache logs and metrics for size, entries, lookup hits/misses, capture and restore timing, write failures, admissions, and evictions.
+- [ ] 5.2 Handle cache I/O errors, failed restore cleanup, graceful shutdown, and interrupted-write recovery without interrupting normal prompt processing.
+- [ ] 5.3 Verify disabled SSD-cache mode leaves existing RAM prompt-cache behavior unchanged.
+
+## 6. Tests and validation
+
+- [ ] 6.1 Add unit tests for identity, deduplication, lineage parentage, capacity accounting, and observed-use eviction priority.
+- [ ] 6.2 Add storage tests for atomic publication, startup recovery, corrupt entries, incompatible model/configuration, and adapter mismatch.
+- [ ] 6.3 Add server integration tests for restart reuse, active-slot capture, strict-prefix matching, identical-prompt fallback, and RAM-versus-SSD source selection.
+- [ ] 6.4 Add entry-spacing and source-selection boundary tests for SSD candidates just below and at the configured prefix-advantage threshold.
+- [ ] 6.5 Add pressure tests for many short independent conversations, a deduplicated shared system prompt across branches, and one long conversation that exhausts the cache alone.
+- [ ] 6.6 Add text-only scope tests covering multimodal bypass, draft/speculative state where supported, and disabled-cache regression behavior.
+- [ ] 6.7 Verify the dedicated-module boundary by testing SSD cache behavior through its lookup and entry interfaces without changing core llama APIs.
+- [ ] 6.8 Benchmark capture, restore, long-context reuse, and RAM-versus-SSD threshold choices to calibrate defaults and validate memory bounds.
