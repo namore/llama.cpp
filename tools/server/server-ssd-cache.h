@@ -83,6 +83,12 @@ server_ssd_cache_digest server_ssd_prefix_digest(const llama_tokens & tokens);
 server_ssd_cache_digest server_ssd_cache_file_identity(const std::string & path);
 server_ssd_cache_digest server_ssd_cache_adapter_identity(const std::vector<common_adapter_lora_info> & adapters);
 
+// SSD only displaces a volatile candidate when it clears the configured token
+// advantage.  A tie remains in RAM (and the caller retains active-over-RAM
+// tie-breaking).
+bool server_ssd_cache_should_restore(uint32_t active_tokens, uint32_t ram_tokens, uint32_t ssd_tokens, uint32_t prefix_advantage);
+bool server_ssd_cache_should_enter(uint32_t candidate_tokens, uint32_t ancestor_tokens, uint32_t prefix_advantage);
+
 class server_ssd_prompt_cache {
 public:
     server_ssd_prompt_cache(const server_ssd_cache_config & config, const server_ssd_cache_compatibility & compatibility);

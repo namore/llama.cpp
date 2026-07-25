@@ -33,6 +33,7 @@ namespace {
 constexpr uint32_t SSD_CACHE_FORMAT_VERSION = 1;
 constexpr uint32_t SSD_CACHE_STATE_LAYOUT_VERSION = 1;
 constexpr char SSD_CACHE_MAGIC[8] = { 'L', 'S', 'S', 'D', 'C', '0', '1', '\0' };
+constexpr char SSD_LINEAGE_MAGIC[8] = { 'L', 'S', 'S', 'D', 'L', '0', '1', '\0' };
 
 // Small private SHA-256 implementation.  Keeping it here avoids making a
 // server-only cache format depend on an optional crypto library.
@@ -159,9 +160,24 @@ struct ssd_disk_header {
     uint64_t draft_size;
     uint8_t payload_sha256[32];
 };
+
+struct ssd_lineage_header {
+    char magic[8];
+    uint32_t format_version;
+    uint32_t record_size;
+    uint64_t n_records;
+};
+
+struct ssd_lineage_record {
+    uint64_t id;
+    uint64_t parent_id;
+    uint32_t n_tokens;
+    uint8_t prefix_digest[16];
+};
 #pragma pack(pop)
 
 static_assert(sizeof(ssd_disk_header) == 148, "SSD cache header must stay fixed-size");
+static_assert(sizeof(ssd_lineage_record) == 36, "SSD cache lineage records must stay fixed-size");
 
 server_ssd_cache_compatibility compatibility_from_header(const ssd_disk_header & header) {
     server_ssd_cache_compatibility result;
@@ -243,6 +259,15 @@ server_ssd_cache_digest server_ssd_cache_adapter_identity(const std::vector<comm
     return short_digest(hash);
 }
 
+bool server_ssd_cache_should_restore(uint32_t active_tokens, uint32_t ram_tokens, uint32_t ssd_tokens, uint32_t prefix_advantage) {
+    const uint32_t volatile_tokens = std::max(active_tokens, ram_tokens);
+    return ssd_tokens >= volatile_tokens && ssd_tokens - volatile_tokens >= prefix_advantage;
+}
+
+bool server_ssd_cache_should_enter(uint32_t candidate_tokens, uint32_t ancestor_tokens, uint32_t prefix_advantage) {
+    return candidate_tokens >= ancestor_tokens && candidate_tokens - ancestor_tokens >= prefix_advantage;
+}
+
 struct server_ssd_prompt_cache::impl {
     struct entry {
         uint64_t id = 0;
@@ -259,6 +284,11 @@ struct server_ssd_prompt_cache::impl {
         std::vector<uint8_t> target;
         std::vector<uint8_t> draft;
     };
+    struct lineage_node {
+        uint64_t parent_id = 0;
+        uint32_t n_tokens = 0;
+        server_ssd_cache_digest digest;
+    };
 
     server_ssd_cache_config config;
     server_ssd_cache_compatibility compatibility;
@@ -271,8 +301,10 @@ struct server_ssd_prompt_cache::impl {
     bool is_enabled = false;
     uint64_t next_id = 1;
     uint64_t bytes_used = 0;
+    uint64_t lineage_bytes = 0;
     double aging_clock = 0.0;
     std::map<uint64_t, entry> entries;
+    std::map<uint64_t, lineage_node> lineage;
     std::map<std::string, uint64_t> by_prefix;
     std::set<std::string> in_flight;
     server_ssd_cache_stats statistics;
@@ -289,8 +321,73 @@ struct server_ssd_prompt_cache::impl {
     ~impl() { stop(); }
 
     std::filesystem::path path_for(uint64_t id) const { return std::filesystem::path(config.directory) / entry_filename(id); }
+    std::filesystem::path lineage_path() const { return std::filesystem::path(config.directory) / ".lineage"; }
 
     static uint64_t entry_bytes(const entry & item) { return sizeof(ssd_disk_header) + item.target_size + item.draft_size; }
+
+    void add_lineage(const entry & item) {
+        lineage.emplace(item.id, lineage_node { item.parent_id, item.n_tokens, item.digest });
+        next_id = std::max(next_id, item.id + 1);
+    }
+
+    bool persist_lineage() {
+        try {
+            const auto final_path = lineage_path();
+            const auto tmp_path = final_path.string() + ".tmp";
+            ssd_lineage_header header = {};
+            memcpy(header.magic, SSD_LINEAGE_MAGIC, sizeof(header.magic));
+            header.format_version = SSD_CACHE_FORMAT_VERSION;
+            header.record_size = sizeof(ssd_lineage_record);
+            header.n_records = lineage.size();
+            std::ofstream output(tmp_path, std::ios::binary | std::ios::trunc);
+            output.write(reinterpret_cast<const char *>(&header), sizeof(header));
+            for (const auto & node : lineage) {
+                ssd_lineage_record record = {};
+                record.id = node.first; record.parent_id = node.second.parent_id; record.n_tokens = node.second.n_tokens;
+                memcpy(record.prefix_digest, node.second.digest.bytes.data(), sizeof(record.prefix_digest));
+                output.write(reinterpret_cast<const char *>(&record), sizeof(record));
+            }
+            output.flush();
+            if (!output) return false;
+#ifndef _WIN32
+            chmod(tmp_path.c_str(), S_IRUSR | S_IWUSR);
+#endif
+            std::filesystem::rename(tmp_path, final_path);
+            lineage_bytes = sizeof(header) + lineage.size() * sizeof(ssd_lineage_record);
+            return true;
+        } catch (const std::exception &) {
+            return false;
+        }
+    }
+
+    void load_lineage() {
+        const auto path = lineage_path();
+        if (!std::filesystem::exists(path)) return;
+        std::ifstream input(path, std::ios::binary);
+        ssd_lineage_header header = {};
+        input.read(reinterpret_cast<char *>(&header), sizeof(header));
+        if (!input || memcmp(header.magic, SSD_LINEAGE_MAGIC, sizeof(header.magic)) != 0 ||
+            header.format_version != SSD_CACHE_FORMAT_VERSION || header.record_size != sizeof(ssd_lineage_record) ||
+            std::filesystem::file_size(path) != sizeof(header) + header.n_records * sizeof(ssd_lineage_record)) {
+            std::error_code ignored; std::filesystem::remove(path, ignored);
+            return;
+        }
+        for (uint64_t i = 0; i < header.n_records; ++i) {
+            ssd_lineage_record record = {};
+            input.read(reinterpret_cast<char *>(&record), sizeof(record));
+            if (!input || record.id == 0 || lineage.count(record.id)) {
+                lineage.clear();
+                std::error_code ignored; std::filesystem::remove(path, ignored);
+                return;
+            }
+            lineage_node node;
+            node.parent_id = record.parent_id; node.n_tokens = record.n_tokens;
+            memcpy(node.digest.bytes.data(), record.prefix_digest, sizeof(record.prefix_digest));
+            lineage.emplace(record.id, node);
+            next_id = std::max(next_id, record.id + 1);
+        }
+        lineage_bytes = sizeof(header) + lineage.size() * sizeof(ssd_lineage_record);
+    }
 
     void initialize() {
         if (config.directory.empty() || config.max_bytes == 0 || config.prefix_advantage <= 0) return;
@@ -307,6 +404,7 @@ struct server_ssd_prompt_cache::impl {
             }
 #endif
             is_enabled = true;
+            load_lineage();
             for (const auto & file : std::filesystem::directory_iterator(config.directory)) {
                 if (!file.is_regular_file()) continue;
                 const auto extension = file.path().extension().string();
@@ -314,7 +412,12 @@ struct server_ssd_prompt_cache::impl {
                 if (extension != ".snapshot") continue;
                 load_metadata(file.path());
             }
-            statistics.bytes = bytes_used;
+            // Old cache directories have no lineage file.  Rebuild it from
+            // committed headers before allowing future eviction.
+            if (!persist_lineage()) {
+                SRV_WRN("%s", "SSD prompt cache could not persist ancestry metadata\n");
+            }
+            statistics.bytes = bytes_used + lineage_bytes;
             statistics.entries = entries.size();
             SRV_INF("SSD prompt cache enabled: %s, %.2f MiB used by %zu entries\n", config.directory.c_str(), bytes_used / (1024.0 * 1024.0), entries.size());
         } catch (const std::exception & error) {
@@ -340,16 +443,17 @@ struct server_ssd_prompt_cache::impl {
         memcpy(item.digest.bytes.data(), header.prefix_digest, item.digest.bytes.size());
         item.target_size = header.target_size; item.draft_size = header.draft_size;
         const auto key = prefix_key(item.n_tokens, item.digest);
-        if (by_prefix.count(key) || bytes_used + entry_bytes(item) > config.max_bytes) return;
-        next_id = std::max(next_id, item.id + 1);
+        if (by_prefix.count(key) || bytes_used + lineage_bytes + entry_bytes(item) > config.max_bytes) return;
+        add_lineage(item);
         bytes_used += entry_bytes(item); by_prefix.emplace(key, item.id); entries.emplace(item.id, item);
     }
 
     bool reserve(const entry & candidate) {
         const uint64_t wanted = entry_bytes(candidate);
-        if (wanted > config.max_bytes) return false;
+        const uint64_t required = wanted + sizeof(ssd_lineage_record);
+        if (required > config.max_bytes) return false;
         const double candidate_priority = candidate.priority;
-        while (bytes_used + wanted > config.max_bytes && !entries.empty()) {
+        while (bytes_used + lineage_bytes + required > config.max_bytes && !entries.empty()) {
             auto victim = std::min_element(entries.begin(), entries.end(), [](const auto & a, const auto & b) { return a.second.priority < b.second.priority; });
             if (victim->second.priority > candidate_priority) return false;
             aging_clock = std::max(aging_clock, victim->second.priority);
@@ -358,9 +462,30 @@ struct server_ssd_prompt_cache::impl {
             bytes_used -= entry_bytes(victim->second);
             by_prefix.erase(prefix_key(victim->second.n_tokens, victim->second.digest));
             entries.erase(victim);
+            recompute_priorities();
             ++statistics.evictions;
         }
-        return bytes_used + wanted <= config.max_bytes;
+        return bytes_used + lineage_bytes + required <= config.max_bytes;
+    }
+
+    uint32_t retained_ancestor_tokens(const entry & item) const {
+        uint64_t id = item.parent_id;
+        while (id) {
+            const auto retained = entries.find(id);
+            if (retained != entries.end()) return retained->second.n_tokens;
+            const auto node = lineage.find(id);
+            if (node == lineage.end()) break;
+            id = node->second.parent_id;
+        }
+        return 0;
+    }
+
+    void recompute_priorities() {
+        for (auto & item : entries) {
+            const uint32_t fallback = retained_ancestor_tokens(item.second);
+            item.second.priority = aging_clock + double((item.second.n_tokens - fallback) * (item.second.hits + 1)) /
+                std::max<uint64_t>(1, entry_bytes(item.second));
+        }
     }
 
     uint64_t nearest_parent(const llama_tokens & tokens) const {
@@ -391,11 +516,15 @@ struct server_ssd_prompt_cache::impl {
                 bytes_used += entry_bytes(item.metadata);
                 by_prefix.emplace(prefix_key(item.metadata.n_tokens, item.metadata.digest), item.metadata.id);
                 entries.emplace(item.metadata.id, item.metadata);
+                add_lineage(item.metadata);
+                if (!persist_lineage()) {
+                    SRV_WRN("%s", "SSD prompt cache could not update ancestry metadata\n");
+                }
                 ++statistics.admissions;
             } else {
                 ++statistics.write_failures;
             }
-            statistics.bytes = bytes_used; statistics.entries = entries.size();
+            statistics.bytes = bytes_used + lineage_bytes; statistics.entries = entries.size();
             cv.notify_all();
         }
     }
@@ -506,7 +635,7 @@ void server_ssd_prompt_cache::enter(const llama_tokens & tokens, llama_context *
         if (impl_->by_prefix.count(key) || impl_->in_flight.count(key)) return;
         metadata.parent_id = impl_->nearest_parent(tokens);
         const uint32_t previous = metadata.parent_id ? impl_->entries.at(metadata.parent_id).n_tokens : 0;
-        if (tokens.size() < size_t(previous) + size_t(impl_->config.prefix_advantage)) return;
+        if (!server_ssd_cache_should_enter(uint32_t(tokens.size()), previous, impl_->config.prefix_advantage)) return;
         metadata.id = impl_->next_id++; metadata.n_tokens = uint32_t(tokens.size()); metadata.digest = digest;
     }
     metadata.target_size = llama_state_seq_get_size_ext(target, sequence_id, LLAMA_STATE_SEQ_FLAGS_NONE);
@@ -577,13 +706,13 @@ bool server_ssd_prompt_cache::restore(const server_ssd_cache_handle & handle, ll
     if (success) {
         auto & item = impl_->entries.at(metadata.id);
         ++item.hits;
-        const uint64_t parent_tokens = item.parent_id && impl_->entries.count(item.parent_id) ? impl_->entries.at(item.parent_id).n_tokens : 0;
+        const uint32_t parent_tokens = impl_->retained_ancestor_tokens(item);
         item.priority = impl_->aging_clock + double((item.n_tokens - parent_tokens) * (item.hits + 1)) / std::max<uint64_t>(1, impl::entry_bytes(item));
     } else {
         std::error_code ignored; std::filesystem::remove(impl_->path_for(metadata.id), ignored);
         impl_->bytes_used -= impl::entry_bytes(metadata); impl_->by_prefix.erase(prefix_key(metadata.n_tokens, metadata.digest)); impl_->entries.erase(metadata.id);
     }
-    impl_->statistics.bytes = impl_->bytes_used; impl_->statistics.entries = impl_->entries.size();
+    impl_->statistics.bytes = impl_->bytes_used + impl_->lineage_bytes; impl_->statistics.entries = impl_->entries.size();
     return success;
 }
 

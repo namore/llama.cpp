@@ -1649,8 +1649,8 @@ private:
                 const auto ssd = text_only && prompt_cache_ssd ? prompt_cache_ssd->lookup(task.tokens.get_text_tokens()) : server_ssd_cache_handle {};
                 const int n_active = ret->prompt.tokens.get_common_prefix(task.tokens);
                 const int n_ram = prompt_cache ? prompt_cache->best_prefix_length(task.tokens) : 0;
-                const int n_mem = std::max(n_active, n_ram);
-                const bool use_ssd = ssd && ssd.n_tokens >= uint32_t(n_mem + params_base.cache_ssd_prefix_advantage);
+                const bool use_ssd = ssd && server_ssd_cache_should_restore(
+                    n_active, n_ram, ssd.n_tokens, params_base.cache_ssd_prefix_advantage);
 
                 if (use_ssd) {
                     const auto text_tokens = task.tokens.get_text_tokens();

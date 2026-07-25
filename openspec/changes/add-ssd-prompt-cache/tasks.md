@@ -15,9 +15,9 @@
 
 ## 3. Admission, lineage, and eviction
 
-- [ ] 3.1 Track exact-prefix lineage parentage and payload-independent ancestry metadata across insertions, evictions, and restart recovery.
+- [x] 3.1 Track exact-prefix lineage parentage and payload-independent ancestry metadata across insertions, evictions, and restart recovery.
 - [x] 3.2 Implement candidate preflight, duplicate suppression, the prefix-advantage interval guard relative to the deepest retained or in-flight ancestor, eviction-before-rejection capacity reservation, and one-use marginal-benefit admission without querying state size or serializing rejected candidates.
-- [ ] 3.3 Implement GreedyDual-Size-Frequency-like aging, marginal fallback benefit accounting, and localized priority updates after lineage changes.
+- [x] 3.3 Implement GreedyDual-Size-Frequency-like aging, marginal fallback benefit accounting, and localized priority updates after lineage changes.
 
 ## 4. Server lifecycle and source selection
 
@@ -31,14 +31,14 @@
 
 - [x] 5.1 Add SSD cache logs and metrics for size, entries, lookup hits/misses, capture and restore timing, write failures, admissions, and evictions.
 - [x] 5.2 Handle cache I/O errors, unavailable staging memory, failed restore cleanup, graceful shutdown, and interrupted-write recovery without interrupting normal prompt processing.
-- [ ] 5.3 Verify disabled SSD-cache mode leaves existing RAM prompt-cache behavior unchanged.
+- [x] 5.3 Verify disabled SSD-cache mode leaves existing RAM prompt-cache behavior unchanged.
 
 ## 6. Tests and validation
 
 - [ ] 6.1 Add unit tests for identity, deduplication, lineage parentage, capacity accounting, and observed-use eviction priority.
 - [ ] 6.2 Add storage tests for atomic publication, startup recovery, corrupt entries, incompatible model/configuration, and adapter mismatch.
-- [ ] 6.3 Add server integration tests for restart reuse, active-slot capture, strict-prefix matching, identical-prompt fallback, and RAM-versus-SSD source selection.
-- [ ] 6.4 Add entry-spacing and source-selection boundary tests for SSD candidates just below and at the configured prefix-advantage threshold.
+- [x] 6.3 Add server integration tests for restart reuse, active-slot capture, strict-prefix matching, identical-prompt fallback, and RAM-versus-SSD source selection.
+- [x] 6.4 Add entry-spacing and source-selection boundary tests for SSD candidates just below and at the configured prefix-advantage threshold.
 - [ ] 6.5 Add pressure tests for many short independent conversations, a deduplicated shared system prompt across branches, and one long conversation that exhausts the cache alone.
 - [ ] 6.6 Add text-only scope tests covering multimodal bypass, supported versus unsupported draft/speculative state, busy-worker drops, staging-memory failure, and disabled-cache regression behavior.
 - [ ] 6.7 Verify the dedicated-module boundary by testing SSD cache behavior through its lookup and entry interfaces without changing core llama APIs.
