@@ -169,6 +169,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--cache-ssd-dir DIR` | directory for persistent SSD prompt cache (default: none)<br/>(env: LLAMA_ARG_CACHE_SSD_DIR) |
 | `--cache-ssd-maxsize N` | maximum SSD prompt cache size in MiB (default: 102400)<br/>(env: LLAMA_ARG_CACHE_SSD_MAXSIZE) |
 | `--cache-ssd-prefix-advantage N` | minimum token advantage required to prefer SSD cache (default: batch size)<br/>(env: LLAMA_ARG_CACHE_SSD_PREFIX_ADVANTAGE) |
+
 | `-kvu, --kv-unified, -no-kvu, --no-kv-unified` | use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)<br/>(env: LLAMA_ARG_KV_UNIFIED) |
 | `--cache-idle-slots, --no-cache-idle-slots` | save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)<br/>(env: LLAMA_ARG_CACHE_IDLE_SLOTS) |
 | `--context-shift, --no-context-shift` | whether to use context shift on infinite text generation (default: disabled)<br/>(env: LLAMA_ARG_CONTEXT_SHIFT) |
@@ -296,6 +297,8 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--spec-default` | enable default speculative decoding config |
 
 <!-- HELP_END -->
+
+The SSD prompt cache supports ordinary text decoding and `draft-mtp` configurations that expose a complete persistent MTP state contract, including separate-KV Qwen and target-shared Gemma 4 Assistant layouts. Entries are isolated by MTP state version, KV topology, and sidecar model identity. If a requested `draft-mtp` configuration cannot provide that contract, the server continues with MTP inference but disables SSD caching before accessing the cache directory, and logs an actionable warning.
 
 Note: If both command line argument and environment variable are both set for the same param, the argument will take precedence over env var.
 

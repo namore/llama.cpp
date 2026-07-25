@@ -2,6 +2,7 @@
 
 #include "log.h"
 #include "server-common.h"
+#include "speculative.h"
 
 #include <algorithm>
 #include <array>
@@ -31,10 +32,9 @@
 
 namespace {
 
-constexpr uint32_t SSD_CACHE_FORMAT_VERSION = 1;
-constexpr uint32_t SSD_CACHE_STATE_LAYOUT_VERSION = 1;
-constexpr char SSD_CACHE_MAGIC[8] = { 'L', 'S', 'S', 'D', 'C', '0', '1', '\0' };
-constexpr char SSD_LINEAGE_MAGIC[8] = { 'L', 'S', 'S', 'D', 'L', '0', '1', '\0' };
+constexpr uint32_t SSD_CACHE_FORMAT_VERSION = 2;
+constexpr char SSD_CACHE_MAGIC[8] = { 'L', 'S', 'S', 'D', 'C', '0', '2', '\0' };
+constexpr char SSD_LINEAGE_MAGIC[8] = { 'L', 'S', 'S', 'D', 'L', '0', '2', '\0' };
 
 // Small private SHA-256 implementation.  Keeping it here avoids making a
 // server-only cache format depend on an optional crypto library.
@@ -137,9 +137,11 @@ std::string prefix_key(uint32_t n_tokens, const server_ssd_cache_digest & digest
 }
 
 bool compatible(const server_ssd_cache_compatibility & a, const server_ssd_cache_compatibility & b) {
-    return a.model == b.model && a.adapters == b.adapters &&
+    return a.model == b.model && a.adapters == b.adapters && a.draft_model == b.draft_model &&
            a.state_layout_version == b.state_layout_version && a.n_ctx == b.n_ctx &&
-           a.n_batch == b.n_batch && a.kv_type == b.kv_type;
+           a.n_batch == b.n_batch && a.kv_type == b.kv_type &&
+           a.speculative_state_version == b.speculative_state_version &&
+           a.speculative_kv_topology == b.speculative_kv_topology;
 }
 
 #pragma pack(push, 1)
@@ -151,7 +153,10 @@ struct ssd_disk_header {
     uint64_t parent_id;
     uint8_t model[16];
     uint8_t adapters[16];
+    uint8_t draft_model[16];
     uint32_t state_layout_version;
+    uint32_t speculative_state_version;
+    uint32_t speculative_kv_topology;
     uint32_t n_ctx;
     uint32_t n_batch;
     uint32_t kv_type;
@@ -159,6 +164,7 @@ struct ssd_disk_header {
     uint8_t prefix_digest[16];
     uint64_t target_size;
     uint64_t draft_size;
+    uint64_t speculative_size;
     uint8_t payload_sha256[32];
 };
 
@@ -177,14 +183,17 @@ struct ssd_lineage_record {
 };
 #pragma pack(pop)
 
-static_assert(sizeof(ssd_disk_header) == 148, "SSD cache header must stay fixed-size");
+static_assert(sizeof(ssd_disk_header) == 180, "SSD cache header must stay fixed-size");
 static_assert(sizeof(ssd_lineage_record) == 36, "SSD cache lineage records must stay fixed-size");
 
 server_ssd_cache_compatibility compatibility_from_header(const ssd_disk_header & header) {
     server_ssd_cache_compatibility result;
     memcpy(result.model.bytes.data(), header.model, 16);
     memcpy(result.adapters.bytes.data(), header.adapters, 16);
+    memcpy(result.draft_model.bytes.data(), header.draft_model, 16);
     result.state_layout_version = header.state_layout_version;
+    result.speculative_state_version = header.speculative_state_version;
+    result.speculative_kv_topology = header.speculative_kv_topology;
     result.n_ctx = header.n_ctx; result.n_batch = header.n_batch; result.kv_type = header.kv_type;
     return result;
 }
@@ -277,6 +286,7 @@ struct server_ssd_prompt_cache::impl {
         server_ssd_cache_digest digest;
         uint64_t target_size = 0;
         uint64_t draft_size = 0;
+        uint64_t speculative_size = 0;
         uint64_t hits = 0;
         double priority = 0.0;
     };
@@ -284,6 +294,7 @@ struct server_ssd_prompt_cache::impl {
         entry metadata;
         std::vector<uint8_t> target;
         std::vector<uint8_t> draft;
+        std::vector<uint8_t> speculative;
     };
     struct lineage_node {
         uint64_t parent_id = 0;
@@ -324,7 +335,7 @@ struct server_ssd_prompt_cache::impl {
     std::filesystem::path path_for(uint64_t id) const { return std::filesystem::path(config.directory) / entry_filename(id); }
     std::filesystem::path lineage_path() const { return std::filesystem::path(config.directory) / ".lineage"; }
 
-    static uint64_t entry_bytes(const entry & item) { return sizeof(ssd_disk_header) + item.target_size + item.draft_size; }
+    static uint64_t entry_bytes(const entry & item) { return sizeof(ssd_disk_header) + item.target_size + item.draft_size + item.speculative_size; }
 
     void add_lineage(const entry & item) {
         lineage.emplace(item.id, lineage_node { item.parent_id, item.n_tokens, item.digest });
@@ -432,7 +443,14 @@ struct server_ssd_prompt_cache::impl {
         std::ifstream input(path, std::ios::binary);
         ssd_disk_header header = {};
         input.read(reinterpret_cast<char *>(&header), sizeof(header));
-        const uint64_t expected = sizeof(header) + header.target_size + header.draft_size;
+        if (header.target_size > config.max_bytes || header.draft_size > config.max_bytes ||
+                header.speculative_size > config.max_bytes ||
+                header.target_size > config.max_bytes - header.draft_size ||
+                header.target_size + header.draft_size > config.max_bytes - header.speculative_size) {
+            std::filesystem::remove(path);
+            return;
+        }
+        const uint64_t expected = sizeof(header) + header.target_size + header.draft_size + header.speculative_size;
         if (!input || memcmp(header.magic, SSD_CACHE_MAGIC, sizeof(header.magic)) != 0 ||
             header.format_version != SSD_CACHE_FORMAT_VERSION || header.header_size != sizeof(header) ||
             !compatible(compatibility_from_header(header), compatibility) ||
@@ -443,7 +461,7 @@ struct server_ssd_prompt_cache::impl {
         entry item;
         item.id = header.id; item.parent_id = header.parent_id; item.n_tokens = header.n_tokens;
         memcpy(item.digest.bytes.data(), header.prefix_digest, item.digest.bytes.size());
-        item.target_size = header.target_size; item.draft_size = header.draft_size;
+        item.target_size = header.target_size; item.draft_size = header.draft_size; item.speculative_size = header.speculative_size;
         const auto key = prefix_key(item.n_tokens, item.digest);
         // Recovery must enforce the same one-payload-per-prefix and capacity
         // rules as live admission.  Leaving rejected files behind would make
@@ -557,20 +575,25 @@ struct server_ssd_prompt_cache::impl {
         const auto tmp_path = final_path.string() + ".tmp";
         try {
             sha256 payload_hash;
-            payload_hash.update(item.target.data(), item.target.size()); payload_hash.update(item.draft.data(), item.draft.size());
+            payload_hash.update(item.target.data(), item.target.size());
+            payload_hash.update(item.draft.data(), item.draft.size());
+            payload_hash.update(item.speculative.data(), item.speculative.size());
             const auto payload_sum = payload_hash.final();
             ssd_disk_header header = {};
             memcpy(header.magic, SSD_CACHE_MAGIC, sizeof(header.magic));
             header.format_version = SSD_CACHE_FORMAT_VERSION; header.header_size = sizeof(header);
             header.id = item.metadata.id; header.parent_id = item.metadata.parent_id;
             memcpy(header.model, compatibility.model.bytes.data(), 16); memcpy(header.adapters, compatibility.adapters.bytes.data(), 16);
+            memcpy(header.draft_model, compatibility.draft_model.bytes.data(), 16);
             header.state_layout_version = compatibility.state_layout_version; header.n_ctx = compatibility.n_ctx;
             header.n_batch = compatibility.n_batch; header.kv_type = compatibility.kv_type;
+            header.speculative_state_version = compatibility.speculative_state_version;
+            header.speculative_kv_topology = compatibility.speculative_kv_topology;
             header.n_tokens = item.metadata.n_tokens; memcpy(header.prefix_digest, item.metadata.digest.bytes.data(), 16);
-            header.target_size = item.target.size(); header.draft_size = item.draft.size();
+            header.target_size = item.target.size(); header.draft_size = item.draft.size(); header.speculative_size = item.speculative.size();
             memcpy(header.payload_sha256, payload_sum.data(), payload_sum.size());
 #ifndef _WIN32
-            const uint64_t total = sizeof(header) + item.target.size() + item.draft.size();
+            const uint64_t total = sizeof(header) + item.target.size() + item.draft.size() + item.speculative.size();
             if (total > uint64_t(std::numeric_limits<off_t>::max())) throw std::runtime_error("cache snapshot is too large");
             const int fd = open(tmp_path.c_str(), O_RDWR | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR);
             if (fd < 0) throw std::runtime_error("failed to create temporary cache snapshot");
@@ -581,6 +604,7 @@ struct server_ssd_prompt_cache::impl {
             memcpy(bytes, &header, sizeof(header));
             memcpy(bytes + sizeof(header), item.target.data(), item.target.size());
             memcpy(bytes + sizeof(header) + item.target.size(), item.draft.data(), item.draft.size());
+            memcpy(bytes + sizeof(header) + item.target.size() + item.draft.size(), item.speculative.data(), item.speculative.size());
             const int sync_result = msync(mapping, size_t(total), MS_SYNC);
             munmap(mapping, size_t(total));
             const int flush_result = fsync(fd);
@@ -591,6 +615,7 @@ struct server_ssd_prompt_cache::impl {
             output.write(reinterpret_cast<const char *>(&header), sizeof(header));
             output.write(reinterpret_cast<const char *>(item.target.data()), item.target.size());
             output.write(reinterpret_cast<const char *>(item.draft.data()), item.draft.size());
+            output.write(reinterpret_cast<const char *>(item.speculative.data()), item.speculative.size());
             output.flush();
             if (!output) throw std::runtime_error("failed to write cache snapshot");
 #endif
@@ -643,7 +668,7 @@ server_ssd_cache_handle server_ssd_prompt_cache::lookup(const llama_tokens & tok
     return best;
 }
 
-void server_ssd_prompt_cache::enter(const llama_tokens & tokens, llama_context * target, llama_context * draft, int32_t sequence_id) {
+void server_ssd_prompt_cache::enter(const llama_tokens & tokens, llama_context * target, llama_context * draft, common_speculative * speculative, int32_t sequence_id) {
     if (tokens.empty() || !target) return;
     const int64_t capture_start = ggml_time_us();
     server_ssd_prefix_hasher hash;
@@ -661,8 +686,15 @@ void server_ssd_prompt_cache::enter(const llama_tokens & tokens, llama_context *
         if (!server_ssd_cache_should_enter(uint32_t(tokens.size()), previous, impl_->config.prefix_advantage)) return;
         metadata.id = impl_->next_id++; metadata.n_tokens = uint32_t(tokens.size()); metadata.digest = digest;
     }
+    const auto capability = common_speculative_get_ssd_state_capability(speculative);
+    if (speculative && !capability.supported) return;
+    if (capability.kv_topology == COMMON_SPECULATIVE_SSD_KV_SEPARATE && draft == nullptr) return;
+    std::vector<uint8_t> speculative_data;
+    if (capability.supported && !common_speculative_capture_ssd_state(speculative, sequence_id, speculative_data)) return;
     metadata.target_size = llama_state_seq_get_size_ext(target, sequence_id, LLAMA_STATE_SEQ_FLAGS_NONE);
-    metadata.draft_size = draft ? llama_state_seq_get_size_ext(draft, sequence_id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+    metadata.draft_size = capability.kv_topology == COMMON_SPECULATIVE_SSD_KV_SEPARATE ?
+        llama_state_seq_get_size_ext(draft, sequence_id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+    metadata.speculative_size = speculative_data.size();
     if (metadata.target_size == 0) return;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -680,7 +712,7 @@ void server_ssd_prompt_cache::enter(const llama_tokens & tokens, llama_context *
         // This is intentionally unavailable in production builds.
         if (std::getenv("LLAMA_SSD_CACHE_TEST_FAIL_STAGING")) throw std::bad_alloc();
 #endif
-        staged.target.resize(metadata.target_size); staged.draft.resize(metadata.draft_size);
+        staged.target.resize(metadata.target_size); staged.draft.resize(metadata.draft_size); staged.speculative = std::move(speculative_data);
     } catch (const std::bad_alloc &) {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         impl_->writer_busy = false; impl_->in_flight.erase(key); impl_->is_enabled = false;
@@ -703,8 +735,9 @@ void server_ssd_prompt_cache::enter(const llama_tokens & tokens, llama_context *
     impl_->cv.notify_one();
 }
 
-bool server_ssd_prompt_cache::restore(const server_ssd_cache_handle & handle, llama_context * target, llama_context * draft, int32_t sequence_id) {
+bool server_ssd_prompt_cache::restore(const server_ssd_cache_handle & handle, llama_context * target, llama_context * draft, common_speculative * speculative, int32_t sequence_id) {
     const int64_t start = ggml_time_us();
+    const auto capability = common_speculative_get_ssd_state_capability(speculative);
     impl::entry metadata;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -717,18 +750,34 @@ bool server_ssd_prompt_cache::restore(const server_ssd_cache_handle & handle, ll
         std::ifstream input(impl_->path_for(metadata.id), std::ios::binary);
         ssd_disk_header header = {};
         input.read(reinterpret_cast<char *>(&header), sizeof(header));
-        std::vector<uint8_t> target_data(header.target_size), draft_data(header.draft_size);
+        const uint64_t expected_size = sizeof(header) + metadata.target_size + metadata.draft_size + metadata.speculative_size;
+        if (!input || memcmp(header.magic, SSD_CACHE_MAGIC, sizeof(header.magic)) != 0 ||
+                header.format_version != SSD_CACHE_FORMAT_VERSION || header.header_size != sizeof(header) ||
+                header.id != metadata.id || header.n_tokens != metadata.n_tokens ||
+                header.target_size != metadata.target_size || header.draft_size != metadata.draft_size ||
+                header.speculative_size != metadata.speculative_size ||
+                std::filesystem::file_size(impl_->path_for(metadata.id)) != expected_size) {
+            throw std::runtime_error("invalid SSD cache snapshot header");
+        }
+        std::vector<uint8_t> target_data(header.target_size), draft_data(header.draft_size), speculative_data(header.speculative_size);
         input.read(reinterpret_cast<char *>(target_data.data()), target_data.size());
         input.read(reinterpret_cast<char *>(draft_data.data()), draft_data.size());
-        sha256 hash; hash.update(target_data.data(), target_data.size()); hash.update(draft_data.data(), draft_data.size());
+        input.read(reinterpret_cast<char *>(speculative_data.data()), speculative_data.size());
+        sha256 hash; hash.update(target_data.data(), target_data.size()); hash.update(draft_data.data(), draft_data.size()); hash.update(speculative_data.data(), speculative_data.size());
         const auto checksum = hash.final();
-        if (input && memcmp(header.magic, SSD_CACHE_MAGIC, sizeof(header.magic)) == 0 && header.id == metadata.id &&
-            header.n_tokens == metadata.n_tokens && memcmp(checksum.data(), header.payload_sha256, checksum.size()) == 0 &&
+        if (input && memcmp(checksum.data(), header.payload_sha256, checksum.size()) == 0 &&
             llama_state_seq_set_data_ext(target, target_data.data(), target_data.size(), sequence_id, 0) == target_data.size() &&
-            (!draft_data.size() || (draft && llama_state_seq_set_data_ext(draft, draft_data.data(), draft_data.size(), sequence_id, 0) == draft_data.size()))) {
+            (!draft_data.size() || (draft && llama_state_seq_set_data_ext(draft, draft_data.data(), draft_data.size(), sequence_id, 0) == draft_data.size())) &&
+            (!speculative_data.size() || (capability.supported && common_speculative_restore_ssd_state(speculative, sequence_id, speculative_data))) ) {
             success = true;
         }
     } catch (const std::exception &) { success = false; }
+    if (!success) {
+        if (target) llama_memory_seq_rm(llama_get_memory(target), sequence_id, 0, -1);
+        if (draft && capability.kv_topology != COMMON_SPECULATIVE_SSD_KV_TARGET_SHARED) {
+            llama_memory_seq_rm(llama_get_memory(draft), sequence_id, 0, -1);
+        }
+    }
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->statistics.restore_us += ggml_time_us() - start;
     if (success) {

@@ -171,6 +171,10 @@ struct common_speculative_impl {
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
 
+    virtual common_speculative_ssd_state_capability ssd_state_capability() const { return {}; }
+    virtual bool capture_ssd_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
+    virtual bool restore_ssd_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) { return false; }
+
     // true if this implementation requires the target context to extract post-norm embeddings
     virtual bool need_embd() const = 0;
 
@@ -1638,6 +1642,59 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         std::memcpy(pending_h[seq_id].data(), verify_h[seq_id].data() + (size_t) i_h * n_embd, row_bytes);
     }
 
+    common_speculative_ssd_state_capability ssd_state_capability() const override {
+        return {
+            /* .supported = */ true,
+            /* .schema_version = */ 1,
+            /* .kv_topology = */ is_mem_shared ? COMMON_SPECULATIVE_SSD_KV_TARGET_SHARED : COMMON_SPECULATIVE_SSD_KV_SEPARATE,
+        };
+    }
+
+    bool capture_ssd_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq || n_embd <= 0) {
+            return false;
+        }
+
+        // A compact little-endian envelope makes payload changes explicit and
+        // prevents a width change from silently corrupting the handoff row.
+        static constexpr char magic[8] = { 'M', 'T', 'P', 'S', 'S', 'D', '0', '1' };
+        const uint32_t version = 1;
+        const uint32_t width = (uint32_t) n_embd;
+        const size_t row_bytes = (size_t) width * sizeof(float);
+        data.resize(sizeof(magic) + sizeof(version) + sizeof(width) + row_bytes);
+        uint8_t * out = data.data();
+        memcpy(out, magic, sizeof(magic)); out += sizeof(magic);
+        memcpy(out, &version, sizeof(version)); out += sizeof(version);
+        memcpy(out, &width, sizeof(width)); out += sizeof(width);
+        memcpy(out, pending_h[seq_id].data(), row_bytes);
+        return true;
+    }
+
+    bool restore_ssd_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq || n_embd <= 0) {
+            return false;
+        }
+        static constexpr char magic[8] = { 'M', 'T', 'P', 'S', 'S', 'D', '0', '1' };
+        const size_t fixed_size = sizeof(magic) + sizeof(uint32_t) * 2;
+        if (data.size() < fixed_size || memcmp(data.data(), magic, sizeof(magic)) != 0) {
+            return false;
+        }
+        const uint8_t * in = data.data() + sizeof(magic);
+        uint32_t version = 0;
+        uint32_t width = 0;
+        memcpy(&version, in, sizeof(version)); in += sizeof(version);
+        memcpy(&width, in, sizeof(width));
+        const size_t row_bytes = (size_t) width * sizeof(float);
+        if (version != 1 || width != (uint32_t) n_embd ||
+                width > SIZE_MAX / sizeof(float) || data.size() != fixed_size + row_bytes) {
+            return false;
+        }
+
+        // All validation above is complete before the state is mutated.
+        memcpy(pending_h[seq_id].data(), data.data() + fixed_size, row_bytes);
+        return true;
+    }
+
     bool need_embd() const override {
         return false;
     }
@@ -2679,6 +2736,28 @@ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id
     for (auto & impl : spec->impls) {
         impl->set_state(seq_id, data);
     }
+}
+
+common_speculative_ssd_state_capability common_speculative_get_ssd_state_capability(const common_speculative * spec) {
+    if (spec == nullptr || spec->impls.size() != 1) {
+        return {};
+    }
+    return spec->impls.front()->ssd_state_capability();
+}
+
+bool common_speculative_capture_ssd_state(const common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data) {
+    data.clear();
+    if (spec == nullptr || spec->impls.size() != 1) {
+        return false;
+    }
+    return spec->impls.front()->capture_ssd_state(seq_id, data);
+}
+
+bool common_speculative_restore_ssd_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data) {
+    if (spec == nullptr || spec->impls.size() != 1) {
+        return false;
+    }
+    return spec->impls.front()->restore_ssd_state(seq_id, data);
 }
 
 void common_speculative_print_stats(const common_speculative * spec) {

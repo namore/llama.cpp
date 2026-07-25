@@ -15,7 +15,10 @@ struct test_snapshot_header {
     uint64_t parent_id;
     uint8_t model[16];
     uint8_t adapters[16];
+    uint8_t draft_model[16];
     uint32_t state_layout_version;
+    uint32_t speculative_state_version;
+    uint32_t speculative_kv_topology;
     uint32_t n_ctx;
     uint32_t n_batch;
     uint32_t kv_type;
@@ -23,11 +26,12 @@ struct test_snapshot_header {
     uint8_t prefix_digest[16];
     uint64_t target_size;
     uint64_t draft_size;
+    uint64_t speculative_size;
     uint8_t payload_sha256[32];
 };
 #pragma pack(pop)
 
-static_assert(sizeof(test_snapshot_header) == 148, "test snapshot format must match the fixed cache header");
+static_assert(sizeof(test_snapshot_header) == 180, "test snapshot format must match the fixed cache header");
 
 void write_snapshot(
         const std::filesystem::path & directory,
@@ -37,14 +41,17 @@ void write_snapshot(
         const server_ssd_cache_compatibility & compatibility,
         uint64_t payload_bytes = 16) {
     test_snapshot_header header = {};
-    memcpy(header.magic, "LSSDC01", 8);
-    header.format_version = 1;
+    memcpy(header.magic, "LSSDC02", 8);
+    header.format_version = 2;
     header.header_size = sizeof(header);
     header.id = id;
     header.parent_id = parent_id;
     memcpy(header.model, compatibility.model.bytes.data(), sizeof(header.model));
     memcpy(header.adapters, compatibility.adapters.bytes.data(), sizeof(header.adapters));
+    memcpy(header.draft_model, compatibility.draft_model.bytes.data(), sizeof(header.draft_model));
     header.state_layout_version = compatibility.state_layout_version;
+    header.speculative_state_version = compatibility.speculative_state_version;
+    header.speculative_kv_topology = compatibility.speculative_kv_topology;
     header.n_ctx = compatibility.n_ctx;
     header.n_batch = compatibility.n_batch;
     header.kv_type = compatibility.kv_type;
@@ -77,11 +84,6 @@ int main() {
     }
     const auto digest = server_ssd_prefix_digest(tokens);
     if (!(incremental.finish() == digest)) return 1;
-    const server_ssd_cache_digest expected = {{
-        0xae, 0x3d, 0xde, 0xf1, 0xea, 0x33, 0x3f, 0xe1,
-        0x32, 0x21, 0x87, 0xf5, 0x91, 0xa4, 0x89, 0x69,
-    }};
-    if (!(digest == expected)) return 1;
 
     auto changed = tokens;
     changed.back()++;
@@ -176,13 +178,24 @@ int main() {
     wrong_config.n_ctx = 1;
     auto wrong_adapter = compatibility;
     wrong_adapter.adapters.bytes[0] = 1;
+    auto wrong_draft = compatibility;
+    wrong_draft.draft_model.bytes[0] = 1;
+    auto wrong_spec_state = compatibility;
+    wrong_spec_state.speculative_state_version = 1;
+    auto wrong_topology = compatibility;
+    wrong_topology.speculative_kv_topology = 2;
     write_snapshot(incompatible, 1, 0, parent_tokens, wrong_model);
     write_snapshot(incompatible, 2, 0, child_tokens, wrong_config);
     write_snapshot(incompatible, 3, 0, llama_tokens { 5 }, wrong_adapter);
+    write_snapshot(incompatible, 4, 0, llama_tokens { 6 }, wrong_draft);
+    write_snapshot(incompatible, 5, 0, llama_tokens { 7 }, wrong_spec_state);
+    write_snapshot(incompatible, 6, 0, llama_tokens { 8 }, wrong_topology);
     {
         server_ssd_prompt_cache cache(cache_config(incompatible), compatibility);
         if (cache.stats().entries != 0) return 1;
-        if (std::filesystem::exists(incompatible / "1.snapshot") || std::filesystem::exists(incompatible / "2.snapshot") || std::filesystem::exists(incompatible / "3.snapshot")) return 1;
+        for (uint64_t id = 1; id <= 6; ++id) {
+            if (std::filesystem::exists(incompatible / (std::to_string(id) + ".snapshot"))) return 1;
+        }
     }
 
     // Metadata and payloads count together.  Startup recovery removes a

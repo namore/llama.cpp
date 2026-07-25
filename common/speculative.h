@@ -5,6 +5,21 @@
 
 struct common_speculative;
 
+// Complete, stable state that can accompany a persistent prompt snapshot.
+// This is deliberately separate from the best-effort checkpoint helpers:
+// persistent storage needs a versioned, fallible contract.
+enum common_speculative_ssd_kv_topology {
+    COMMON_SPECULATIVE_SSD_KV_NONE,
+    COMMON_SPECULATIVE_SSD_KV_SEPARATE,
+    COMMON_SPECULATIVE_SSD_KV_TARGET_SHARED,
+};
+
+struct common_speculative_ssd_state_capability {
+    bool supported = false;
+    uint32_t schema_version = 0;
+    common_speculative_ssd_kv_topology kv_topology = COMMON_SPECULATIVE_SSD_KV_NONE;
+};
+
 // comma separated list the provided types
 std::string common_speculative_type_name_str(const std::vector<enum common_speculative_type> & types);
 
@@ -73,6 +88,13 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t
 // (optional) get/set internal state
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
 void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
+
+// Return and use the durable-state contract for the initialized speculative
+// configuration.  Restore validates all bytes before changing implementation
+// state, so callers can safely fall back to ordinary prompt evaluation.
+common_speculative_ssd_state_capability common_speculative_get_ssd_state_capability(const common_speculative * spec);
+bool common_speculative_capture_ssd_state(const common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
+bool common_speculative_restore_ssd_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
 
 // print statistics about the speculative decoding
 void common_speculative_print_stats(const common_speculative * spec);

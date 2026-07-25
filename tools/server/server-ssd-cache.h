@@ -15,6 +15,8 @@
 #include <string>
 #include <vector>
 
+struct common_speculative;
+
 struct server_ssd_cache_digest {
     std::array<uint8_t, 16> bytes = {};
 
@@ -34,7 +36,13 @@ struct server_ssd_cache_compatibility {
     // change is deliberately not a compatibility gate; failed restores are.
     server_ssd_cache_digest model;
     server_ssd_cache_digest adapters;
-    uint32_t state_layout_version = 1;
+    // Set only for a speculative configuration with a complete persistent
+    // state contract.  This keeps ordinary, separate-KV, and shared-KV
+    // snapshots from ever sharing a cache entry.
+    server_ssd_cache_digest draft_model;
+    uint32_t state_layout_version = 2;
+    uint32_t speculative_state_version = 0;
+    uint32_t speculative_kv_topology = 0;
     uint32_t n_ctx = 0;
     uint32_t n_batch = 0;
     uint32_t kv_type = 0;
@@ -100,14 +108,15 @@ public:
     bool enabled() const;
     server_ssd_cache_handle lookup(const llama_tokens & tokens, bool require_strict_prefix = true);
 
-    // Captures the current complete target and optional draft sequence state.
+    // Captures the current complete target, optional independent draft, and
+    // optional speculative implementation state.
     // A busy writer, duplicate, insufficient prefix advance, or failed
     // admission is a normal no-op and never delays prompt processing.
-    void enter(const llama_tokens & tokens, llama_context * target, llama_context * draft, int32_t sequence_id);
+    void enter(const llama_tokens & tokens, llama_context * target, llama_context * draft, common_speculative * speculative, int32_t sequence_id);
 
     // Restores only the selected lookup result.  On failure the caller can
     // continue normal prompt processing; the corrupt entry is retired.
-    bool restore(const server_ssd_cache_handle & handle, llama_context * target, llama_context * draft, int32_t sequence_id);
+    bool restore(const server_ssd_cache_handle & handle, llama_context * target, llama_context * draft, common_speculative * speculative, int32_t sequence_id);
 
     server_ssd_cache_stats stats() const;
     void shutdown();

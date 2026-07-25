@@ -919,6 +919,7 @@ private:
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
     std::unique_ptr<server_ssd_prompt_cache> prompt_cache_ssd;
+    common_speculative_ssd_state_capability ssd_spec_capability;
 
     server_metrics metrics;
 
@@ -1302,6 +1303,8 @@ private:
             model_dft = nullptr;
         }
 
+        ssd_spec_capability = common_speculative_get_ssd_state_capability(spec.get());
+
         for (int i = 0; i < params_base.n_parallel; i++) {
             server_slot & slot = slots[i];
 
@@ -1363,6 +1366,12 @@ private:
         SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
 
         if (!params_base.cache_ssd_dir.empty()) {
+            // Do this after speculative initialization and before the cache
+            // constructor: an unsupported MTP configuration must not create,
+            // lock, scan, or otherwise touch its requested directory.
+            if (spec_mtp && spec && !ssd_spec_capability.supported) {
+                SRV_WRN("%s", "SSD prompt cache disabled: --cache-ssd-dir was requested, but draft-mtp does not support complete persistent state snapshots for this model/configuration; MTP inference remains enabled\n");
+            } else {
             server_ssd_cache_config cache_config;
             cache_config.directory = params_base.cache_ssd_dir;
             cache_config.max_bytes = uint64_t(params_base.cache_ssd_maxsize_mib) * 1024 * 1024;
@@ -1371,11 +1380,17 @@ private:
             server_ssd_cache_compatibility cache_compatibility;
             cache_compatibility.model = server_ssd_cache_file_identity(params_base.model.path);
             cache_compatibility.adapters = server_ssd_cache_adapter_identity(params_base.lora_adapters);
+            if (ssd_spec_capability.supported && !params_base.speculative.draft.mparams.path.empty()) {
+                cache_compatibility.draft_model = server_ssd_cache_file_identity(params_base.speculative.draft.mparams.path);
+            }
+            cache_compatibility.speculative_state_version = ssd_spec_capability.schema_version;
+            cache_compatibility.speculative_kv_topology = ssd_spec_capability.kv_topology;
             cache_compatibility.n_ctx = llama_n_ctx(ctx_tgt);
             cache_compatibility.n_batch = llama_n_batch(ctx_tgt);
             prompt_cache_ssd = std::make_unique<server_ssd_prompt_cache>(cache_config, cache_compatibility);
             if (!prompt_cache_ssd->enabled()) {
                 prompt_cache_ssd.reset();
+            }
             }
         }
 
@@ -1645,11 +1660,8 @@ private:
 
                 const int64_t t_start = ggml_time_us();
 
-                // Draft/speculative state is not yet a complete portable
-                // snapshot contract.  Keep both probing and entry disabled
-                // until every enabled speculative backend can be captured and
-                // restored as one stable state.
-                const bool text_only = !spec && !task.tokens.has_media() && !ret->prompt.tokens.has_media();
+                const bool text_only = (!spec || ssd_spec_capability.supported) &&
+                    !task.tokens.has_media() && !ret->prompt.tokens.has_media();
                 const auto ssd = text_only && prompt_cache_ssd ? prompt_cache_ssd->lookup(task.tokens.get_text_tokens()) : server_ssd_cache_handle {};
                 const int n_active = ret->prompt.tokens.get_common_prefix(task.tokens);
                 const int n_ram = prompt_cache ? prompt_cache->best_prefix_length(task.tokens) : 0;
@@ -1664,8 +1676,9 @@ private:
                     const auto text_tokens = task.tokens.get_text_tokens();
                     llama_tokens prefix(text_tokens.begin(), text_tokens.begin() + ssd.n_tokens);
                     ret->prompt_clear();
-                    if (prompt_cache_ssd->restore(ssd, ctx_tgt, ctx_dft, ret->id)) {
+                    if (prompt_cache_ssd->restore(ssd, ctx_tgt, ctx_dft, spec.get(), ret->id)) {
                         ret->prompt.tokens = server_tokens(prefix, false);
+                        SRV_INF("restored SSD prompt cache entry %" PRIu64 " (%u tokens)\n", ssd.id, ssd.n_tokens);
                         SRV_TRC(" - restored %u prompt tokens from SSD cache\n", ssd.n_tokens);
                     } else {
                         ret->prompt_clear();
@@ -3971,13 +3984,11 @@ private:
             SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) ids.size() - 1, (int) n_draft, slot.prompt.n_tokens());
         });
 
-        // A prompt state is stable only after post-decode has completed.  V1
-        // deliberately bypasses multimodal and speculative slots: their full
-        // state contracts are not represented by text tokens alone.
-        if (prompt_cache_ssd && !spec) {
+        // A prompt state is stable only after post-decode has completed.
+        if (prompt_cache_ssd && (!spec || ssd_spec_capability.supported)) {
             for (auto & slot : slots) {
                 if (slot.is_processing() && !slot.prompt.tokens.has_media() && !slot.prompt.tokens.empty()) {
-                    prompt_cache_ssd->enter(slot.prompt.tokens.get_text_tokens(), ctx_tgt, nullptr, slot.id);
+                    prompt_cache_ssd->enter(slot.prompt.tokens.get_text_tokens(), ctx_tgt, ctx_dft, spec.get(), slot.id);
                 }
             }
         }
