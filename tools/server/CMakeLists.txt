@@ -21,6 +21,8 @@ add_library(${TARGET} STATIC
     server-tools.h
     server-schema.cpp
     server-schema.h
+    server-ssd-cache.cpp
+    server-ssd-cache.h
 )
 
 if (BUILD_SHARED_LIBS)
@@ -30,6 +32,12 @@ endif()
 target_include_directories(${TARGET} PRIVATE ../mtmd)
 target_include_directories(${TARGET} PRIVATE ${CMAKE_SOURCE_DIR})
 target_link_libraries(${TARGET} PUBLIC llama-common mtmd ${CMAKE_THREAD_LIBS_INIT})
+
+if (LLAMA_BUILD_TESTS)
+    add_executable(test-server-ssd-cache tests/test-ssd-cache.cpp)
+    target_link_libraries(test-server-ssd-cache PRIVATE server-context)
+    add_test(NAME test-server-ssd-cache COMMAND test-server-ssd-cache)
+endif()
 
 # llama-server-impl: server logic, reusable by app
 

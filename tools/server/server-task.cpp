@@ -1555,6 +1555,17 @@ json server_task_result_metrics::to_json() {
 
         { "n_decode_total",                  n_decode_total },
         { "n_busy_slots_total",              n_busy_slots_total },
+        { "ssd_cache", {
+            { "bytes",          ssd_cache.bytes },
+            { "entries",        ssd_cache.entries },
+            { "lookup_hits",    ssd_cache.lookup_hits },
+            { "lookup_misses",  ssd_cache.lookup_misses },
+            { "admissions",     ssd_cache.admissions },
+            { "evictions",      ssd_cache.evictions },
+            { "write_failures", ssd_cache.write_failures },
+            { "capture_us",     ssd_cache.capture_us },
+            { "restore_us",     ssd_cache.restore_us },
+        }},
 
         { "slots",                           slots_data },
     };
@@ -1807,6 +1818,14 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     }
 
     return true;
+}
+
+int server_prompt_cache::best_prefix_length(const server_tokens & tokens_new) const {
+    int best = 0;
+    for (const auto & state : states) {
+        best = std::max(best, (int) state.prompt.tokens.get_common_prefix(tokens_new));
+    }
+    return best;
 }
 
 void server_prompt_cache::update() {

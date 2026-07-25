@@ -5,6 +5,7 @@
 #include "server-task.h"
 #include "server-queue.h"
 #include "server-schema.h"
+#include "server-ssd-cache.h"
 #include "server-stream.h"
 
 #include "build-info.h"
@@ -917,6 +918,7 @@ private:
     int n_empty_consecutive = 0;
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
+    std::unique_ptr<server_ssd_prompt_cache> prompt_cache_ssd;
 
     server_metrics metrics;
 
@@ -1006,6 +1008,10 @@ private:
 
         params_base = params;
         params_base.n_outputs_max = server_n_outputs_max(params_base);
+
+        if (params_base.cache_ssd_prefix_advantage == 0) {
+            params_base.cache_ssd_prefix_advantage = params_base.n_batch;
+        }
 
         const bool has_mmproj = !params.mmproj.path.empty();
         const bool has_draft = params.speculative.has_dft();
@@ -1356,6 +1362,23 @@ private:
         }
         SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
 
+        if (!params_base.cache_ssd_dir.empty()) {
+            server_ssd_cache_config cache_config;
+            cache_config.directory = params_base.cache_ssd_dir;
+            cache_config.max_bytes = uint64_t(params_base.cache_ssd_maxsize_mib) * 1024 * 1024;
+            cache_config.prefix_advantage = params_base.cache_ssd_prefix_advantage;
+
+            server_ssd_cache_compatibility cache_compatibility;
+            cache_compatibility.model = server_ssd_cache_file_identity(params_base.model.path);
+            cache_compatibility.adapters = server_ssd_cache_adapter_identity(params_base.lora_adapters);
+            cache_compatibility.n_ctx = llama_n_ctx(ctx_tgt);
+            cache_compatibility.n_batch = llama_n_batch(ctx_tgt);
+            prompt_cache_ssd = std::make_unique<server_ssd_prompt_cache>(cache_config, cache_compatibility);
+            if (!prompt_cache_ssd->enabled()) {
+                prompt_cache_ssd.reset();
+            }
+        }
+
         if (params_base.n_ctx_checkpoints > 0) {
             SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
                     params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
@@ -1612,7 +1635,7 @@ private:
         }
 
         if (ret) {
-            update_cache = update_cache && prompt_cache;
+            update_cache = update_cache && (prompt_cache || prompt_cache_ssd);
 
             // cache prompts only for completion tasks
             update_cache = update_cache && task.type == SERVER_TASK_TYPE_COMPLETION;
@@ -1622,13 +1645,30 @@ private:
 
                 const int64_t t_start = ggml_time_us();
 
-                ret->prompt_save(*prompt_cache);
+                const bool text_only = !task.tokens.has_media() && !ret->prompt.tokens.has_media();
+                const auto ssd = text_only && prompt_cache_ssd ? prompt_cache_ssd->lookup(task.tokens.get_text_tokens()) : server_ssd_cache_handle {};
+                const int n_active = ret->prompt.tokens.get_common_prefix(task.tokens);
+                const int n_ram = prompt_cache ? prompt_cache->best_prefix_length(task.tokens) : 0;
+                const int n_mem = std::max(n_active, n_ram);
+                const bool use_ssd = ssd && ssd.n_tokens >= uint32_t(n_mem + params_base.cache_ssd_prefix_advantage);
 
-                if (!ret->prompt_load(*prompt_cache, task.tokens)) {
+                if (use_ssd) {
+                    const auto text_tokens = task.tokens.get_text_tokens();
+                    llama_tokens prefix(text_tokens.begin(), text_tokens.begin() + ssd.n_tokens);
                     ret->prompt_clear();
+                    if (prompt_cache_ssd->restore(ssd, ctx_tgt, ctx_dft, ret->id)) {
+                        ret->prompt.tokens = server_tokens(prefix, false);
+                        SRV_TRC(" - restored %u prompt tokens from SSD cache\n", ssd.n_tokens);
+                    } else {
+                        ret->prompt_clear();
+                    }
+                } else if (prompt_cache) {
+                    ret->prompt_save(*prompt_cache);
+                    if (!ret->prompt_load(*prompt_cache, task.tokens)) {
+                        ret->prompt_clear();
+                    }
+                    prompt_cache->update();
                 }
-
-                prompt_cache->update();
 
                 SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
             }
@@ -2502,6 +2542,9 @@ private:
 
                     res->n_decode_total          = metrics.n_decode_total;
                     res->n_busy_slots_total      = metrics.n_busy_slots_total;
+                    if (prompt_cache_ssd) {
+                        res->ssd_cache = prompt_cache_ssd->stats();
+                    }
 
                     if (task.metrics_reset_bucket) {
                         metrics.reset_bucket();
@@ -3919,6 +3962,17 @@ private:
 
             SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) ids.size() - 1, (int) n_draft, slot.prompt.n_tokens());
         });
+
+        // A prompt state is stable only after post-decode has completed.  V1
+        // deliberately bypasses multimodal and speculative slots: their full
+        // state contracts are not represented by text tokens alone.
+        if (prompt_cache_ssd && !spec) {
+            for (auto & slot : slots) {
+                if (slot.is_processing() && !slot.prompt.tokens.has_media() && !slot.prompt.tokens.empty()) {
+                    prompt_cache_ssd->enter(slot.prompt.tokens.get_text_tokens(), ctx_tgt, nullptr, slot.id);
+                }
+            }
+        }
     }
 
     int get_slot_n_ctx() {
@@ -4394,6 +4448,26 @@ void server_routes::init_routes() {
                     {"name",  "n_tokens_max"},
                     {"help",  "Largest observed n_tokens."},
                     {"value",  res_task->n_tokens_max}
+            }, {
+                    {"name",  "ssd_cache_lookup_hits_total"},
+                    {"help",  "SSD prompt cache metadata lookup hits."},
+                    {"value", res_task->ssd_cache.lookup_hits}
+            }, {
+                    {"name",  "ssd_cache_lookup_misses_total"},
+                    {"help",  "SSD prompt cache metadata lookup misses."},
+                    {"value", res_task->ssd_cache.lookup_misses}
+            }, {
+                    {"name",  "ssd_cache_admissions_total"},
+                    {"help",  "SSD prompt cache snapshots admitted."},
+                    {"value", res_task->ssd_cache.admissions}
+            }, {
+                    {"name",  "ssd_cache_evictions_total"},
+                    {"help",  "SSD prompt cache snapshots evicted."},
+                    {"value", res_task->ssd_cache.evictions}
+            }, {
+                    {"name",  "ssd_cache_write_failures_total"},
+                    {"help",  "SSD prompt cache write failures."},
+                    {"value", res_task->ssd_cache.write_failures}
             }}},
             {"gauge", {{
                     {"name",  "prompt_tokens_seconds"},
@@ -4415,6 +4489,22 @@ void server_routes::init_routes() {
                     {"name",  "n_busy_slots_per_decode"},
                     {"help",  "Average number of busy slots per llama_decode() call"},
                     {"value",  (float) res_task->n_busy_slots_total / std::max((float) res_task->n_decode_total, 1.f)}
+            },{
+                    {"name",  "ssd_cache_bytes"},
+                    {"help",  "SSD prompt cache bytes used."},
+                    {"value", res_task->ssd_cache.bytes}
+            },{
+                    {"name",  "ssd_cache_entries"},
+                    {"help",  "SSD prompt cache entries."},
+                    {"value", res_task->ssd_cache.entries}
+            },{
+                    {"name",  "ssd_cache_capture_seconds"},
+                    {"help",  "Total SSD prompt cache capture time."},
+                    {"value", double(res_task->ssd_cache.capture_us) / 1.e6}
+            },{
+                    {"name",  "ssd_cache_restore_seconds"},
+                    {"help",  "Total SSD prompt cache restore time."},
+                    {"value", double(res_task->ssd_cache.restore_us) / 1.e6}
             }}}
         };
 

@@ -1,14 +1,14 @@
 ## ADDED Requirements
 
 ### Requirement: Optional bounded SSD prompt cache configuration
-llama-server SHALL keep SSD prompt caching disabled unless both an SSD cache directory and a positive maximum size in MiB are configured. When enabled, the cache SHALL use the configured directory as its only storage root and SHALL enforce the configured capacity across committed entries, metadata, and temporary files. The server SHALL expose a fixed `--cache-ssd-prefix-advantage` setting in tokens, with environment variable `LLAMA_ARG_CACHE_SSD_PREFIX_ADVANTAGE`. When it is not explicitly configured, the setting SHALL default to the configured server batch size.
+llama-server SHALL keep SSD prompt caching disabled unless `--cache-ssd-dir` names an SSD cache directory. `--cache-ssd-maxsize` SHALL set a positive maximum size in MiB and default to 102400 MiB. When enabled, the cache SHALL use the configured directory as its only storage root and SHALL enforce the configured capacity across committed entries, metadata, and temporary files. The server SHALL expose a fixed `--cache-ssd-prefix-advantage` setting in tokens, with environment variables `LLAMA_ARG_CACHE_SSD_DIR`, `LLAMA_ARG_CACHE_SSD_MAXSIZE`, and `LLAMA_ARG_CACHE_SSD_PREFIX_ADVANTAGE`. When it is not explicitly configured, the advantage setting SHALL default to the configured server batch size.
 
 #### Scenario: Server starts without SSD cache configuration
-- **WHEN** llama-server is started without SSD cache directory and size configuration
+- **WHEN** llama-server is started without `--cache-ssd-dir`
 - **THEN** it SHALL retain existing prompt-cache behavior without creating SSD cache files
 
 #### Scenario: Server starts with SSD cache configuration
-- **WHEN** llama-server is started with an SSD cache directory and a positive size limit
+- **WHEN** llama-server is started with `--cache-ssd-dir` and a positive `--cache-ssd-maxsize`
 - **THEN** it SHALL initialize a persistent SSD prompt cache rooted at that directory
 
 #### Scenario: Candidate exceeds cache capacity

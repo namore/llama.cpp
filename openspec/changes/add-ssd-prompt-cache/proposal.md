@@ -6,7 +6,7 @@ An optional, bounded SSD-backed cache provides durable reuse across slot churn a
 
 ## What Changes
 
-- Add an optional SSD-backed prompt-cache layer for llama-server, configured by a cache directory, a maximum cache size in MiB, and `--cache-ssd-prefix-advantage`, used for both snapshot spacing and SSD-versus-RAM selection.
+- Add an optional SSD-backed prompt-cache layer for llama-server, configured by `--cache-ssd-dir`, `--cache-ssd-maxsize`, and `--cache-ssd-prefix-advantage`, used for both snapshot spacing and SSD-versus-RAM selection.
 - Persist complete, compatible sequence-state snapshots that can be restored after a server restart.
 - Offer every stable post-decode slot state to the SSD cache independently of the existing active-slot and RAM prompt caches, while persisting only prefixes that advance by the configured minimum advantage.
 - Identify reusable snapshots by a model/configuration key, token-prefix length, and a cryptographic 128-bit prefix digest; restore only exact matching prefixes.

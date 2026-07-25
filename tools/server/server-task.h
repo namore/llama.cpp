@@ -2,6 +2,7 @@
 
 #include "common.h"
 #include "llama.h"
+#include "server-ssd-cache.h"
 
 #include <string>
 #include <unordered_set>
@@ -532,6 +533,8 @@ struct server_task_result_metrics : server_task_result {
     uint64_t n_decode_total     = 0;
     uint64_t n_busy_slots_total = 0;
 
+    server_ssd_cache_stats ssd_cache;
+
     // while we can also use std::vector<server_slot> this requires copying the slot object which can be quite messy
     // therefore, we use json to temporarily store the slot.to_json() result
     json slots_data = json::array();
@@ -651,6 +654,10 @@ struct server_prompt_cache {
     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
 
     bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_main, llama_context * ctx_drft, int32_t id_slot);
+
+    // Metadata-only RAM candidate probe.  This lets the server choose between
+    // active, RAM, and SSD states before consuming or loading any payload.
+    int best_prefix_length(const server_tokens & tokens_new) const;
 
     void update();
 };
