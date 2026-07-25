@@ -1205,6 +1205,54 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     }
 };
 
+bool common_speculative_mtp_ssd_state_capture(const std::vector<float> & pending_h, std::vector<uint8_t> & data) {
+    static constexpr char magic[8] = { 'M', 'T', 'P', 'S', 'S', 'D', '0', '1' };
+    const uint32_t version = 1;
+    if (pending_h.empty() || pending_h.size() > UINT32_MAX ||
+            pending_h.size() > (SIZE_MAX - sizeof(magic) - sizeof(version) - sizeof(uint32_t)) / sizeof(float)) {
+        data.clear();
+        return false;
+    }
+
+    const uint32_t width = uint32_t(pending_h.size());
+    const size_t row_bytes = pending_h.size() * sizeof(float);
+    data.resize(sizeof(magic) + sizeof(version) + sizeof(width) + row_bytes);
+    uint8_t * out = data.data();
+    memcpy(out, magic, sizeof(magic)); out += sizeof(magic);
+    memcpy(out, &version, sizeof(version)); out += sizeof(version);
+    memcpy(out, &width, sizeof(width)); out += sizeof(width);
+    memcpy(out, pending_h.data(), row_bytes);
+    return true;
+}
+
+bool common_speculative_mtp_ssd_state_restore(uint32_t n_embd, const std::vector<uint8_t> & data, std::vector<float> & pending_h) {
+    static constexpr char magic[8] = { 'M', 'T', 'P', 'S', 'S', 'D', '0', '1' };
+    const size_t fixed_size = sizeof(magic) + sizeof(uint32_t) * 2;
+    if (n_embd == 0 || data.size() < fixed_size || memcmp(data.data(), magic, sizeof(magic)) != 0) {
+        return false;
+    }
+
+    const uint8_t * in = data.data() + sizeof(magic);
+    uint32_t version = 0;
+    uint32_t width = 0;
+    memcpy(&version, in, sizeof(version)); in += sizeof(version);
+    memcpy(&width, in, sizeof(width));
+    if (version != 1 || width != n_embd || width > SIZE_MAX / sizeof(float)) {
+        return false;
+    }
+    const size_t row_bytes = size_t(width) * sizeof(float);
+    if (data.size() != fixed_size + row_bytes) {
+        return false;
+    }
+
+    // Decode into a temporary vector so malformed data cannot alter the
+    // existing handoff state.
+    std::vector<float> restored(width);
+    memcpy(restored.data(), data.data() + fixed_size, row_bytes);
+    pending_h = std::move(restored);
+    return true;
+}
+
 struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
 
@@ -1654,45 +1702,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq || n_embd <= 0) {
             return false;
         }
-
-        // A compact little-endian envelope makes payload changes explicit and
-        // prevents a width change from silently corrupting the handoff row.
-        static constexpr char magic[8] = { 'M', 'T', 'P', 'S', 'S', 'D', '0', '1' };
-        const uint32_t version = 1;
-        const uint32_t width = (uint32_t) n_embd;
-        const size_t row_bytes = (size_t) width * sizeof(float);
-        data.resize(sizeof(magic) + sizeof(version) + sizeof(width) + row_bytes);
-        uint8_t * out = data.data();
-        memcpy(out, magic, sizeof(magic)); out += sizeof(magic);
-        memcpy(out, &version, sizeof(version)); out += sizeof(version);
-        memcpy(out, &width, sizeof(width)); out += sizeof(width);
-        memcpy(out, pending_h[seq_id].data(), row_bytes);
-        return true;
+        return common_speculative_mtp_ssd_state_capture(pending_h[seq_id], data);
     }
 
     bool restore_ssd_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq || n_embd <= 0) {
             return false;
         }
-        static constexpr char magic[8] = { 'M', 'T', 'P', 'S', 'S', 'D', '0', '1' };
-        const size_t fixed_size = sizeof(magic) + sizeof(uint32_t) * 2;
-        if (data.size() < fixed_size || memcmp(data.data(), magic, sizeof(magic)) != 0) {
-            return false;
-        }
-        const uint8_t * in = data.data() + sizeof(magic);
-        uint32_t version = 0;
-        uint32_t width = 0;
-        memcpy(&version, in, sizeof(version)); in += sizeof(version);
-        memcpy(&width, in, sizeof(width));
-        const size_t row_bytes = (size_t) width * sizeof(float);
-        if (version != 1 || width != (uint32_t) n_embd ||
-                width > SIZE_MAX / sizeof(float) || data.size() != fixed_size + row_bytes) {
-            return false;
-        }
-
-        // All validation above is complete before the state is mutated.
-        memcpy(pending_h[seq_id].data(), data.data() + fixed_size, row_bytes);
-        return true;
+        return common_speculative_mtp_ssd_state_restore(uint32_t(n_embd), data, pending_h[seq_id]);
     }
 
     bool need_embd() const override {

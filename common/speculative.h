@@ -20,6 +20,11 @@ struct common_speculative_ssd_state_capability {
     common_speculative_ssd_kv_topology kv_topology = COMMON_SPECULATIVE_SSD_KV_NONE;
 };
 
+// Internal MTP durable-state envelope helpers.  They are separate from the
+// MTP driver so focused tests can validate the byte contract without a model.
+bool common_speculative_mtp_ssd_state_capture(const std::vector<float> & pending_h, std::vector<uint8_t> & data);
+bool common_speculative_mtp_ssd_state_restore(uint32_t n_embd, const std::vector<uint8_t> & data, std::vector<float> & pending_h);
+
 // comma separated list the provided types
 std::string common_speculative_type_name_str(const std::vector<enum common_speculative_type> & types);
 

@@ -1304,6 +1304,13 @@ private:
         }
 
         ssd_spec_capability = common_speculative_get_ssd_state_capability(spec.get());
+#if defined(LLAMA_SERVER_SSD_CACHE_TESTING)
+        // Exercise the startup gate without adding an unsupported production
+        // speculative implementation solely for a server integration test.
+        if (spec_mtp && std::getenv("LLAMA_SSD_CACHE_TEST_FORCE_UNSUPPORTED_MTP")) {
+            ssd_spec_capability = {};
+        }
+#endif
 
         for (int i = 0; i < params_base.n_parallel; i++) {
             server_slot & slot = slots[i];

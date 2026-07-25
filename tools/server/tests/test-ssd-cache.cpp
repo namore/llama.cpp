@@ -29,9 +29,25 @@ struct test_snapshot_header {
     uint64_t speculative_size;
     uint8_t payload_sha256[32];
 };
+
+struct test_lineage_header {
+    char magic[8];
+    uint32_t format_version;
+    uint32_t record_size;
+    uint64_t n_records;
+};
+
+struct test_lineage_record {
+    uint64_t id;
+    uint64_t parent_id;
+    uint32_t n_tokens;
+    uint8_t prefix_digest[16];
+};
 #pragma pack(pop)
 
 static_assert(sizeof(test_snapshot_header) == 180, "test snapshot format must match the fixed cache header");
+static_assert(sizeof(test_lineage_header) == 24, "test lineage header must match the cache header");
+static_assert(sizeof(test_lineage_record) == 36, "test lineage record must match the cache record");
 
 void write_snapshot(
         const std::filesystem::path & directory,
@@ -39,7 +55,9 @@ void write_snapshot(
         uint64_t parent_id,
         const llama_tokens & tokens,
         const server_ssd_cache_compatibility & compatibility,
-        uint64_t payload_bytes = 16) {
+        uint64_t target_bytes = 16,
+        uint64_t draft_bytes = 0,
+        uint64_t speculative_bytes = 0) {
     test_snapshot_header header = {};
     memcpy(header.magic, "LSSDC02", 8);
     header.format_version = 2;
@@ -58,11 +76,13 @@ void write_snapshot(
     header.n_tokens = uint32_t(tokens.size());
     const auto digest = server_ssd_prefix_digest(tokens);
     memcpy(header.prefix_digest, digest.bytes.data(), sizeof(header.prefix_digest));
-    header.target_size = payload_bytes;
+    header.target_size = target_bytes;
+    header.draft_size = draft_bytes;
+    header.speculative_size = speculative_bytes;
 
     std::ofstream output(directory / (std::to_string(id) + ".snapshot"), std::ios::binary);
     output.write(reinterpret_cast<const char *>(&header), sizeof(header));
-    for (uint64_t i = 0; i < payload_bytes; ++i) output.put(0);
+    for (uint64_t i = 0; i < target_bytes + draft_bytes + speculative_bytes; ++i) output.put(0);
 }
 
 server_ssd_cache_config cache_config(const std::filesystem::path & directory, uint64_t max_bytes = 1024 * 1024) {
@@ -196,6 +216,39 @@ int main() {
         for (uint64_t id = 1; id <= 6; ++id) {
             if (std::filesystem::exists(incompatible / (std::to_string(id) + ".snapshot"))) return 1;
         }
+    }
+
+    // MTP snapshots account for all three payloads and maintain separate-KV
+    // and target-shared profiles as incompatible cache populations.  Shared
+    // KV stores target plus implementation state only.
+    auto separate_mtp = compatibility;
+    separate_mtp.speculative_state_version = 1;
+    separate_mtp.speculative_kv_topology = 1;
+    separate_mtp.draft_model.bytes[0] = 1;
+    const auto separate = directory / "separate-mtp";
+    std::filesystem::create_directories(separate);
+    write_snapshot(separate, 1, 0, parent_tokens, separate_mtp, 16, 8, 12);
+    {
+        const uint64_t expected_bytes = sizeof(test_snapshot_header) + 16 + 8 + 12 +
+            sizeof(test_lineage_header) + sizeof(test_lineage_record);
+        server_ssd_prompt_cache cache(cache_config(separate, expected_bytes), separate_mtp);
+        if (cache.stats().entries != 1 || cache.stats().bytes != expected_bytes || !cache.lookup(parent_tokens, false)) return 1;
+    }
+
+    auto shared_mtp = separate_mtp;
+    shared_mtp.speculative_kv_topology = 2;
+    const auto shared = directory / "shared-mtp";
+    std::filesystem::create_directories(shared);
+    write_snapshot(shared, 1, 0, parent_tokens, shared_mtp, 16, 0, 12);
+    {
+        const uint64_t expected_bytes = sizeof(test_snapshot_header) + 16 + 12 +
+            sizeof(test_lineage_header) + sizeof(test_lineage_record);
+        server_ssd_prompt_cache cache(cache_config(shared, expected_bytes), shared_mtp);
+        if (cache.stats().entries != 1 || cache.stats().bytes != expected_bytes || !cache.lookup(parent_tokens, false)) return 1;
+    }
+    {
+        server_ssd_prompt_cache cache(cache_config(shared, sizeof(test_snapshot_header) + 16 + 12 + 1024), separate_mtp);
+        if (cache.stats().entries != 0 || std::filesystem::exists(shared / "1.snapshot")) return 1;
     }
 
     // Metadata and payloads count together.  Startup recovery removes a

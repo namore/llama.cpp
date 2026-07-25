@@ -2,6 +2,8 @@ import time
 import re
 import shutil
 import os
+import struct
+import pytest
 
 from utils import *
 
@@ -16,6 +18,40 @@ def make_server(cache_dir, advantage=1, cache_ram=0):
     server.n_predict = 1
     server.temperature = 0.0
     return server
+
+
+def mtp_model(env_name):
+    path = os.environ.get(env_name)
+    if not path:
+        pytest.skip(f"set {env_name} to run this MTP SSD-cache test")
+    if not os.path.isfile(path):
+        pytest.skip(f"MTP model fixture does not exist: {path}")
+    return path
+
+
+def make_mtp_server(model_path, cache_dir):
+    server = ServerPreset.tinyllama2()
+    server.model_hf_repo = None
+    server.model_hf_file = None
+    server.model_file = model_path
+    server.cache_ram = 0
+    server.cache_ssd_dir = str(cache_dir)
+    server.cache_ssd_maxsize = 16 * 1024
+    server.cache_ssd_prefix_advantage = 1
+    server.server_metrics = True
+    server.spec_type = "draft-mtp"
+    server.n_predict = 1
+    server.temperature = 0.0
+    return server
+
+
+def snapshot_payload_sizes(cache_dir):
+    snapshots = list(cache_dir.glob("*.snapshot"))
+    assert snapshots
+    data = snapshots[0].read_bytes()
+    # The v2 fixed header stores target, independent-draft, and speculative
+    # payload sizes consecutively at byte 124.
+    return struct.unpack_from("<QQQ", data, 124)
 
 
 def metric_body(server):
@@ -235,3 +271,81 @@ def test_ssd_cache_bypasses_multimodal_and_speculative_states(tmp_path):
     time.sleep(0.1)
     assert metric_value(speculative, "ssd_cache_admissions_total") == 0
     assert metric_value(speculative, "ssd_cache_lookup_misses_total") == 0
+
+
+@pytest.mark.slow
+@pytest.mark.model
+@pytest.mark.parametrize("model_env", [
+    "LLAMA_TEST_QWEN_MTP_DENSE_MODEL",
+    "LLAMA_TEST_QWEN_MTP_MOE_MODEL",
+])
+def test_ssd_cache_mtp_qwen_round_trip_after_restart(tmp_path, model_env):
+    model_path = mtp_model(model_env)
+    cache_dir = tmp_path / "qwen-mtp-cache"
+    prompt = "An MTP SSD cache must restore this Qwen prompt prefix exactly."
+
+    server = make_mtp_server(model_path, cache_dir)
+    server.start(timeout_seconds=600)
+    response = server.make_request("POST", "/completion", data={"prompt": prompt, "cache_prompt": True}, timeout=600)
+    assert response.status_code == 200
+    wait_for_admission(server)
+    server.stop()
+
+    target_size, draft_size, speculative_size = snapshot_payload_sizes(cache_dir)
+    assert target_size > 0
+    assert draft_size > 0
+    assert speculative_size > 0
+
+    server = make_mtp_server(model_path, cache_dir)
+    server.start(timeout_seconds=600)
+    response = server.make_request("POST", "/completion", data={"prompt": prompt + " Continue.", "cache_prompt": True}, timeout=600)
+    assert response.status_code == 200
+    wait_for_metric(server, "ssd_cache_lookup_hits_total", 1)
+
+
+@pytest.mark.slow
+@pytest.mark.model
+def test_ssd_cache_mtp_gemma_shared_kv_round_trip(tmp_path):
+    model_path = mtp_model("LLAMA_TEST_GEMMA4_ASSISTANT_MTP_MODEL")
+    cache_dir = tmp_path / "gemma-mtp-cache"
+    prompt = "A Gemma shared-KV MTP cache must retain this prompt prefix."
+
+    server = make_mtp_server(model_path, cache_dir)
+    server.start(timeout_seconds=600)
+    response = server.make_request("POST", "/completion", data={"prompt": prompt, "cache_prompt": True}, timeout=600)
+    assert response.status_code == 200
+    wait_for_admission(server)
+    server.stop()
+
+    target_size, draft_size, speculative_size = snapshot_payload_sizes(cache_dir)
+    assert target_size > 0
+    assert draft_size == 0
+    assert speculative_size > 0
+
+    server = make_mtp_server(model_path, cache_dir)
+    server.start(timeout_seconds=600)
+    response = server.make_request("POST", "/completion", data={"prompt": prompt + " Continue.", "cache_prompt": True}, timeout=600)
+    assert response.status_code == 200
+    wait_for_metric(server, "ssd_cache_lookup_hits_total", 1)
+
+
+@pytest.mark.slow
+@pytest.mark.model
+def test_ssd_cache_unsupported_mtp_warning_avoids_cache_directory(tmp_path, monkeypatch):
+    model_path = mtp_model("LLAMA_TEST_QWEN_MTP_MOE_MODEL")
+    cache_dir = tmp_path / "unsupported-mtp-cache"
+    log_path = tmp_path / "unsupported-mtp.log"
+    monkeypatch.setenv("LLAMA_SSD_CACHE_TEST_FORCE_UNSUPPORTED_MTP", "1")
+
+    server = make_mtp_server(model_path, cache_dir)
+    server.log_path = str(log_path)
+    server.start(timeout_seconds=600)
+    response = server.make_request("POST", "/completion", data={
+        "prompt": "MTP inference remains usable when SSD caching is unavailable.",
+        "cache_prompt": True,
+    }, timeout=600)
+    assert response.status_code == 200
+    server.stop()
+
+    assert not cache_dir.exists()
+    assert "SSD prompt cache disabled: --cache-ssd-dir was requested, but draft-mtp does not support complete persistent state snapshots" in log_path.read_text()

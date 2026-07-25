@@ -3,7 +3,7 @@
 - [x] 1.1 Define an internal common speculative SSD-state capability, including versioned payload capture/validated restore and a draft-KV topology descriptor.
 - [x] 1.2 Implement the MTP capability by serializing and validating each sequence's `pending_h` handoff state.
 - [x] 1.3 Identify separate-KV and target-shared MTP contexts through the capability contract, including Gemma 4 Assistant shared-KV behavior.
-- [ ] 1.4 Add focused common-layer tests for MTP state round trips and malformed, width-mismatched, or version-mismatched payload rejection.
+- [x] 1.4 Add focused common-layer tests for MTP state round trips and malformed, width-mismatched, or version-mismatched payload rejection.
 
 ## 2. SSD snapshot format and compatibility
 
@@ -11,7 +11,7 @@
 - [x] 2.2 Store the MTP execution profile in cache compatibility, including state schema, KV topology, and distinct MTP/draft model identity.
 - [x] 2.3 Capture target and independent draft KV only when required by the advertised topology; capture target-owned shared KV once for Gemma.
 - [x] 2.4 Make speculative-payload restore failure retire/fail the entry safely and leave the slot clear for ordinary prompt processing.
-- [ ] 2.5 Extend SSD cache module tests for payload accounting, integrity/recovery, profile incompatibility, and shared-KV entry semantics.
+- [x] 2.5 Extend SSD cache module tests for payload accounting, integrity/recovery, profile incompatibility, and shared-KV entry semantics.
 
 ## 3. Server capability gating and integration
 
@@ -23,12 +23,12 @@
 
 ## 4. End-to-end coverage and documentation
 
-- [ ] 4.1 Add server coverage asserting unsupported MTP plus `--cache-ssd-dir` logs the disablement warning and does not access the configured directory.
-- [ ] 4.2 Add model-backed SSD cache round-trip coverage for Qwen3.5/3.6 dense and MoE MTP profiles, including prompt reuse after restart where fixtures permit.
-- [ ] 4.3 Add model-backed SSD cache round-trip coverage for Gemma 4 Assistant MTP, verifying target-owned shared-KV capture and restore.
+- [x] 4.1 Add server coverage asserting unsupported MTP plus `--cache-ssd-dir` logs the disablement warning and does not access the configured directory.
+- [x] 4.2 Add model-backed SSD cache round-trip coverage for Qwen3.5/3.6 dense and MoE MTP profiles, including prompt reuse after restart where fixtures permit.
+- [x] 4.3 Add model-backed SSD cache round-trip coverage for Gemma 4 Assistant MTP, verifying target-owned shared-KV capture and restore.
 - [x] 4.4 Update server SSD-cache documentation to describe supported MTP use and the explicit unsupported-MTP warning behavior.
 
 ## 5. Verification
 
 - [x] 5.1 Build affected server and common targets, then run SSD cache unit/integration tests and MTP speculative tests.
-- [ ] 5.2 Run regression coverage for ordinary non-speculative SSD caching to confirm the snapshot-format revision preserves existing behavior.
+- [x] 5.2 Run regression coverage for ordinary non-speculative SSD caching to confirm the snapshot-format revision preserves existing behavior.
