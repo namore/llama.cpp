@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Optional bounded SSD prompt cache configuration
-llama-server SHALL keep SSD prompt caching disabled unless both an SSD cache directory and a positive maximum size in MiB are configured. When enabled, the cache SHALL use the configured directory as its only storage root and SHALL enforce the configured capacity across committed entries, metadata, and temporary files. The server SHALL expose a fixed SSD prefix-advantage setting in tokens. When it is not explicitly configured, the setting SHALL default to the configured server batch size.
+llama-server SHALL keep SSD prompt caching disabled unless both an SSD cache directory and a positive maximum size in MiB are configured. When enabled, the cache SHALL use the configured directory as its only storage root and SHALL enforce the configured capacity across committed entries, metadata, and temporary files. The server SHALL expose a fixed `--cache-ssd-prefix-advantage` setting in tokens, with environment variable `LLAMA_ARG_CACHE_SSD_PREFIX_ADVANTAGE`. When it is not explicitly configured, the setting SHALL default to the configured server batch size.
 
 #### Scenario: Server starts without SSD cache configuration
 - **WHEN** llama-server is started without SSD cache directory and size configuration
@@ -35,7 +35,7 @@ The SSD prompt-cache feature SHALL encapsulate storage, state metadata, prefix h
 - **THEN** filesystem access and retention policy SHALL be performed by the dedicated SSD cache modules rather than scattered through slot lifecycle code
 
 ### Requirement: Durable compatible snapshot persistence
-The SSD prompt cache SHALL persist complete sequence-state snapshots that are self-validating and reusable after a llama-server restart. Each snapshot SHALL contain compatibility metadata for the model identity, sequence-state layout, relevant context and KV configuration, and adapter stack. The cache SHALL reject a snapshot whose compatibility metadata does not match the loaded server configuration or whose state restore fails.
+The SSD prompt cache SHALL persist complete sequence-state snapshots that are self-validating and reusable after a llama-server restart. Each snapshot SHALL contain compatibility metadata for the model identity, sequence-state layout, relevant context and KV configuration, and adapter stack. The cache SHALL reject a snapshot whose compatibility metadata does not match the loaded server configuration or whose state restore fails. It SHALL cache speculative configurations only when their complete required per-slot state can be captured and restored through a stable server-side interface.
 
 #### Scenario: Compatible snapshot survives restart
 - **WHEN** a compatible snapshot has completed persistence and the server is restarted with the same model and compatible configuration
@@ -76,7 +76,7 @@ The SSD cache SHALL assign each accepted snapshot an immutable identifier and pa
 - **THEN** descendant snapshot payloads SHALL remain independently restorable
 
 ### Requirement: Independent stable-state entry
-The server SHALL offer each stable post-decode text slot state to the SSD cache independently of active-slot and RAM prompt-cache admission. For a new compatible candidate of prefix length `n`, let `n_prev` be the prefix length of its deepest retained or in-flight exact-prefix SSD ancestor, or zero if no such ancestor exists. The SSD cache SHALL reject the candidate before state-size lookup or payload capture when `n < n_prev + N`, where `N` is the configured SSD prefix-advantage. A candidate that reaches this interval MAY still be rejected by duplicate detection, capacity reservation, or admission policy.
+The server SHALL offer each stable post-decode text slot state to the SSD cache independently of active-slot and RAM prompt-cache admission. For a new compatible candidate of prefix length `n`, let `n_prev` be the prefix length of its deepest retained or in-flight exact-prefix SSD ancestor, or zero if no such ancestor exists. The SSD cache SHALL reject the candidate before state-size lookup or payload capture when `n < n_prev + N`, where `N` is the configured SSD prefix-advantage. A candidate that reaches this interval MAY still be rejected by duplicate detection, capacity reservation, admission policy, or an active staged/committing write.
 
 #### Scenario: Long-lived active slot
 - **WHEN** a text completion remains in an active slot across multiple successful decode passes
@@ -132,11 +132,19 @@ The SSD cache SHALL use an aging, size-aware, frequency-aware admission and evic
 - **THEN** the cache SHALL not persist the candidate
 
 ### Requirement: Crash-safe cache storage and recovery
-The SSD cache SHALL write new payloads through temporary files and SHALL publish a snapshot only after integrity verification, synchronization, and atomic replacement. Startup recovery SHALL ignore and clean up incomplete, corrupt, and invalid entries. The cache directory and cache-created files SHALL be owner-readable only.
+The SSD cache SHALL capture an admitted stable state into one bounded private RAM staging buffer and commit it through at most one asynchronous worker. That worker SHALL write new payloads through temporary mapped files and SHALL publish a snapshot only after integrity verification, synchronization, and atomic replacement. Startup recovery SHALL ignore and clean up incomplete, corrupt, and invalid entries. The cache directory and cache-created files SHALL be owner-readable only and exclusively owned by one llama-server process.
 
 #### Scenario: Interrupted snapshot write
 - **WHEN** llama-server stops while a snapshot temporary file is being written
 - **THEN** the next server start SHALL not expose that snapshot for lookup
+
+#### Scenario: SSD worker is busy
+- **WHEN** a stable candidate reaches the SSD cache while another snapshot is staged or being committed
+- **THEN** the cache SHALL skip the new candidate without delaying normal prompt processing
+
+#### Scenario: Staging memory is unavailable
+- **WHEN** an admitted snapshot cannot allocate its bounded private staging buffer
+- **THEN** the server SHALL disable SSD caching for the remainder of the process and continue normal prompt processing
 
 #### Scenario: Corrupt committed entry
 - **WHEN** startup recovery or lookup detects a corrupt committed cache entry

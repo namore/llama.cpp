@@ -53,7 +53,7 @@ For a new candidate with prefix length `n`, `enter` finds the deepest compatible
 n >= n_prev + N
 ```
 
-`N` is the configured SSD prefix-advantage, which defaults to the configured server batch size. This makes the same simple token distance the snapshot interval and the minimum advantage required for SSD to displace a volatile state. A candidate that passes the interval guard can still be rejected by duplicate detection, capacity reservation, or admission policy.
+`N` is the configured `--cache-ssd-prefix-advantage`, which defaults to the configured server batch size. This makes the same simple token distance the snapshot interval and the minimum advantage required for SSD to displace a volatile state. A candidate that passes the interval guard can still be rejected by duplicate detection, capacity reservation, admission policy, or an active staged/committing write.
 
 The service therefore performs a cheap metadata-only rejection on most calls. It only obtains the serialized state size and captures payload bytes when the prefix is new, advances sufficiently beyond its durable fallback, and can plausibly be admitted. This single hook covers prompt processing, active generation, and states that will later become idle, without depending on the RAM-cache path.
 
@@ -71,6 +71,8 @@ The parent link is used only by retention policy. A snapshot is reusable only wh
 
 This accepts the negligible collision probability of a cryptographic 128-bit digest in exchange for removing duplicated prompt token storage. The cache does not use a hash-only partial-prefix match.
 
+The digest is the first 128 bits of SHA-256 over a versioned, domain-separated binary framing: a fixed domain tag, the cache-format version, the token count, and each token as a fixed-width little-endian integer. The server computes the digest incrementally while processing the request prefix. This avoids a new dependency and prevents ambiguity between token encodings or cache-format revisions.
+
 ### Strict-prefix restore and first-version model scope
 
 An SSD snapshot is restored only as a complete prefix of the incoming request. The server does not load a longer SSD state and trim it to a shorter LCP. This avoids needing to persist `common_prompt_checkpoint` rollback states for SWA, recurrent, and hybrid models.
@@ -81,20 +83,22 @@ The first version caches only text-only prompts. Multimodal `server_tokens` use 
 
 ### Compatibility and snapshot contents
 
-Each state payload contains the complete target sequence state, plus independent draft and speculative state where the current server configuration requires them. It includes a compact compatibility record covering:
+Each state payload contains the complete target sequence state and, where present, the draft context sequence state. SSD caching is enabled only for speculative configurations whose complete per-slot state can be captured and restored through a stable server-side interface; unsupported speculative implementations bypass SSD lookup and entry. It includes a compact compatibility record covering:
 
 - a cheap local model-file identity derived from canonical split-file identities, sizes, timestamps, and relevant model metadata;
 - state-layout and cache-format compatibility versions, not the llama.cpp build commit as a hard gate;
 - context/KV settings that change sequence-state interpretation;
 - a fixed-size adapter-stack fingerprint containing ordered adapter identities, scales, and aLoRA state.
 
-The build commit is diagnostic metadata only. A failed restore is treated as a cache miss and the invalid entry becomes eligible for cleanup. This permits reuse across unrelated llama-server updates while rejecting known incompatible data without hashing model weights at startup.
+The build commit is diagnostic metadata only. A failed restore is treated as a cache miss and the invalid entry becomes eligible for cleanup. This permits reuse across unrelated llama-server updates while rejecting known incompatible data without hashing model weights at startup. Adapter identity hashes ordered adapter file identities, scales, and aLoRA state.
+
+The entry format is one fixed-version binary file per snapshot. Its fixed-size header contains a magic value, format version, header size, immutable and parent identifiers, compatibility record, prefix identity, payload sizes and offsets, and a SHA-256 payload checksum. All multibyte fields are little-endian. The cache names committed entries by their immutable ID and never parses unbounded or implicit offsets.
 
 ### Persistence, capture, and recovery
 
-For an admitted active-slot candidate, create a sized temporary file and capture the sequence state directly into a writable mapped payload. This avoids a second multi-GiB host vector. After capture, a bounded background commit path verifies integrity, syncs the file, atomically renames it, and publishes its metadata. The capture itself remains serialized with server context access; mmap removes an extra buffer but not the required device-to-host transfer.
+For an admitted active-slot candidate, first reserve capacity and capture the sequence state into private, bounded RAM staging buffers while the server context owns a stable slot state. The cache permits at most one staged or committing snapshot; when that worker is busy, later candidates are dropped before staging allocation. The worker alone creates and writes a sized temporary mapped file from those staging buffers, verifies integrity, syncs it, atomically renames it, and publishes its metadata. This deliberately bounds additional host memory to one complete target-plus-draft snapshot and isolates server-context access from mapped-file and storage faults. If staging memory is unavailable, SSD caching disables itself for the process and normal prompt processing continues.
 
-Temporary files, metadata, and committed payloads all count toward the configured capacity. Incomplete files are ignored and cleaned up during startup recovery. Files and directories use owner-only permissions. Graceful shutdown drains committed work where practical; an interrupted in-flight entry is safely absent after restart.
+Temporary files, metadata, and committed payloads all count toward the configured capacity. After an eligible candidate's state size is known, the cache evicts lower-priority committed entries and reserves the temporary file's eventual committed size before staging it; only then may it reject an oversize or unadmittable candidate. Incomplete files are ignored and cleaned up during startup recovery. Files and directories use owner-only permissions, and an exclusive directory lock prevents multiple server processes from owning the cache. Graceful shutdown drains committed work where practical; an interrupted in-flight entry is safely absent after restart.
 
 ### Cost-aware, observed-use retention
 
@@ -106,13 +110,13 @@ priority(p) = aging_clock
               / payload_bytes(p)
 ```
 
-`initial_marginal_benefit` is a small one-use prior for admission. Each successful SSD restore adds the observed or estimated net benefit over the fallback. The cache evicts the lowest priority entries until capacity is satisfied and advances the aging clock to the evicted priority.
+`initial_marginal_benefit` is `n_p - n_a`, the token distance to the best retained ancestor. Each successful SSD restore adds the same marginal token benefit. The cache evicts the lowest priority entries until capacity is satisfied and advances the aging clock to the evicted priority. This intentionally simple v1 estimate is measured by the benchmarks before considering a timing-based policy.
 
 When a snapshot is inserted or evicted, only its nearby lineage relationships need recalculation. This retains local density awareness: a snapshot's benefit is the recomputation gap it uniquely covers, rather than a fixed global start/tip distribution. A shared system prompt accumulates direct hits across branches and is deduplicated, while a large unique tip must justify its bytes through larger or repeated marginal benefit.
 
 ### Fixed SSD-versus-RAM selection threshold and observability
 
-Before restoring state for a request, the server probes active-slot, RAM-cache, and SSD candidates without consuming them. Let `n_mem` be the reusable prefix length of the best active or RAM candidate and `n_ssd` be that of the best exact SSD candidate. The server exposes a fixed `N`-token SSD prefix-advantage setting, defaulting to the configured server batch size, and selects SSD only when:
+Before restoring state for a request, the server probes active-slot, RAM-cache, and SSD candidates without consuming them. Let `n_mem` be the reusable prefix length of the best active or RAM candidate and `n_ssd` be that of the best exact SSD candidate. The server exposes a fixed `--cache-ssd-prefix-advantage` setting, defaulting to the configured server batch size, and selects SSD only when:
 
 ```text
 n_ssd >= n_mem + N
@@ -125,7 +129,7 @@ Expose cache size, entry count, lookup hits/misses, capture/restore timing, writ
 ## Risks / Trade-offs
 
 - [Large state capture pauses inference work] -> Reject candidates that have not advanced by `N` tokens beyond their durable fallback, capture only admitted candidates, bound in-flight work, and keep disk sync off the server context path after capture.
-- [Writable mmap behavior differs by platform] -> Isolate mapping behind a portable storage abstraction and provide a bounded-buffer fallback where writable mappings are unavailable.
+- [Mapped-file persistence differs by platform] -> Isolate the Windows and POSIX worker-side mapping implementations; no generic synchronous mapped capture fallback is required.
 - [A cryptographic prefix digest collision restores a wrong state] -> Use a domain-separated 128-bit cryptographic digest; the residual probability is accepted explicitly.
 - [Cheap model identity misses an unusual in-place model replacement] -> Include file identity and metadata in the compatibility key, reject restore failures, and document that the directory is local and single-owner.
 - [Exact identical prompts cannot use a tip without rollback] -> Use the preceding strict-prefix snapshot and measure the resulting recomputation before adding complexity.
@@ -141,6 +145,5 @@ Rollback consists of disabling the SSD cache configuration and removing its dire
 
 ## Open Questions
 
-- Select the portable cryptographic digest implementation and writable-mmap abstraction without adding an undesirable runtime dependency.
-- Calibrate the automatic admission prior and later long-context snapshot sparsity using benchmark measurements.
-- Confirm through model-specific tests that strict-prefix restore is sufficient for all intended SWA, recurrent, hybrid, draft, and speculative configurations.
+- Calibrate the `--cache-ssd-prefix-advantage` default and later long-context snapshot sparsity using benchmark measurements.
+- Confirm through model-specific tests that strict-prefix restore is sufficient for all supported SWA, recurrent, hybrid, draft, and speculative configurations.

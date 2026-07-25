@@ -6,7 +6,7 @@ An optional, bounded SSD-backed cache provides durable reuse across slot churn a
 
 ## What Changes
 
-- Add an optional SSD-backed prompt-cache layer for llama-server, configured by a cache directory, a maximum cache size in MiB, and a minimum SSD prefix advantage used for both snapshot spacing and SSD-versus-RAM selection.
+- Add an optional SSD-backed prompt-cache layer for llama-server, configured by a cache directory, a maximum cache size in MiB, and `--cache-ssd-prefix-advantage`, used for both snapshot spacing and SSD-versus-RAM selection.
 - Persist complete, compatible sequence-state snapshots that can be restored after a server restart.
 - Offer every stable post-decode slot state to the SSD cache independently of the existing active-slot and RAM prompt caches, while persisting only prefixes that advance by the configured minimum advantage.
 - Identify reusable snapshots by a model/configuration key, token-prefix length, and a cryptographic 128-bit prefix digest; restore only exact matching prefixes.
@@ -14,7 +14,7 @@ An optional, bounded SSD-backed cache provides durable reuse across slot churn a
 - Deduplicate identical snapshot prefixes across slots and lineages.
 - Select between active-slot, RAM-cache, and SSD-cache candidates with a fixed, configurable minimum additional reusable-prefix threshold before disk is preferred over RAM; only restore the selected source.
 - Admit and evict SSD entries with an aging, size-aware, frequency-aware policy whose per-hit value is the marginal work saved relative to the nearest retained ancestor snapshot.
-- Use crash-safe writes and startup recovery for the cache directory. Incomplete, corrupt, or incompatible entries are ignored as cache misses.
+- Capture one admitted snapshot into a bounded private RAM staging buffer, then commit it through one asynchronous mapped-file worker. Use crash-safe writes and startup recovery for the cache directory. Incomplete, corrupt, or incompatible entries are ignored as cache misses.
 - Scope initial SSD caching to text-only prompt states. Existing multimodal and RAM-cache behavior remains unchanged.
 - Keep the feature encapsulated in dedicated server cache modules with narrow integration points rather than spreading SSD storage and policy through llama-server or llama core.
 
