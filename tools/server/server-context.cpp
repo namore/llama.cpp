@@ -1645,7 +1645,11 @@ private:
 
                 const int64_t t_start = ggml_time_us();
 
-                const bool text_only = !task.tokens.has_media() && !ret->prompt.tokens.has_media();
+                // Draft/speculative state is not yet a complete portable
+                // snapshot contract.  Keep both probing and entry disabled
+                // until every enabled speculative backend can be captured and
+                // restored as one stable state.
+                const bool text_only = !spec && !task.tokens.has_media() && !ret->prompt.tokens.has_media();
                 const auto ssd = text_only && prompt_cache_ssd ? prompt_cache_ssd->lookup(task.tokens.get_text_tokens()) : server_ssd_cache_handle {};
                 const int n_active = ret->prompt.tokens.get_common_prefix(task.tokens);
                 const int n_ram = prompt_cache ? prompt_cache->best_prefix_length(task.tokens) : 0;
@@ -4472,6 +4476,10 @@ void server_routes::init_routes() {
                     {"name",  "ssd_cache_write_failures_total"},
                     {"help",  "SSD prompt cache write failures."},
                     {"value", res_task->ssd_cache.write_failures}
+            }, {
+                    {"name",  "ssd_cache_busy_drops_total"},
+                    {"help",  "SSD prompt cache candidates dropped while the worker is busy."},
+                    {"value", res_task->ssd_cache.busy_drops}
             }}},
             {"gauge", {{
                     {"name",  "prompt_tokens_seconds"},

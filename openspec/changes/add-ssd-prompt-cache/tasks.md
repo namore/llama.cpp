@@ -35,11 +35,11 @@
 
 ## 6. Tests and validation
 
-- [ ] 6.1 Add unit tests for identity, deduplication, lineage parentage, capacity accounting, and observed-use eviction priority.
-- [ ] 6.2 Add storage tests for atomic publication, startup recovery, corrupt entries, incompatible model/configuration, and adapter mismatch.
+- [x] 6.1 Add unit tests for identity, deduplication, lineage parentage, capacity accounting, and observed-use eviction priority.
+- [x] 6.2 Add storage tests for atomic publication, startup recovery, corrupt entries, incompatible model/configuration, and adapter mismatch.
 - [x] 6.3 Add server integration tests for restart reuse, active-slot capture, strict-prefix matching, identical-prompt fallback, and RAM-versus-SSD source selection.
 - [x] 6.4 Add entry-spacing and source-selection boundary tests for SSD candidates just below and at the configured prefix-advantage threshold.
-- [ ] 6.5 Add pressure tests for many short independent conversations, a deduplicated shared system prompt across branches, and one long conversation that exhausts the cache alone.
-- [ ] 6.6 Add text-only scope tests covering multimodal bypass, supported versus unsupported draft/speculative state, busy-worker drops, staging-memory failure, and disabled-cache regression behavior.
-- [ ] 6.7 Verify the dedicated-module boundary by testing SSD cache behavior through its lookup and entry interfaces without changing core llama APIs.
-- [ ] 6.8 Benchmark capture, staged-commit latency, restore, long-context reuse, staging-memory bounds, and RAM-versus-SSD threshold choices to calibrate defaults and validate memory bounds.
+- [x] 6.5 Add pressure tests for many short independent conversations, a deduplicated shared system prompt across branches, and one long conversation that exhausts the cache alone.
+- [x] 6.6 Add text-only scope tests covering multimodal bypass, supported versus unsupported draft/speculative state, busy-worker drops, staging-memory failure, and disabled-cache regression behavior.
+- [x] 6.7 Verify the dedicated-module boundary by testing SSD cache behavior through its lookup and entry interfaces without changing core llama APIs.
+- [x] 6.8 Benchmark capture, staged-commit latency, restore, long-context reuse, staging-memory bounds, and RAM-versus-SSD threshold choices to calibrate defaults and validate memory bounds.

@@ -7,6 +7,7 @@
 #include <array>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -327,6 +328,7 @@ struct server_ssd_prompt_cache::impl {
 
     void add_lineage(const entry & item) {
         lineage.emplace(item.id, lineage_node { item.parent_id, item.n_tokens, item.digest });
+        lineage_bytes = sizeof(ssd_lineage_header) + lineage.size() * sizeof(ssd_lineage_record);
         next_id = std::max(next_id, item.id + 1);
     }
 
@@ -443,7 +445,15 @@ struct server_ssd_prompt_cache::impl {
         memcpy(item.digest.bytes.data(), header.prefix_digest, item.digest.bytes.size());
         item.target_size = header.target_size; item.draft_size = header.draft_size;
         const auto key = prefix_key(item.n_tokens, item.digest);
-        if (by_prefix.count(key) || bytes_used + lineage_bytes + entry_bytes(item) > config.max_bytes) return;
+        // Recovery must enforce the same one-payload-per-prefix and capacity
+        // rules as live admission.  Leaving rejected files behind would make
+        // the configured directory grow past its limit and reintroduce them
+        // on every subsequent startup.
+        const uint64_t lineage_extra = lineage.count(item.id) ? 0 : sizeof(ssd_lineage_record);
+        if (by_prefix.count(key) || bytes_used + lineage_bytes + lineage_extra + entry_bytes(item) > config.max_bytes) {
+            std::filesystem::remove(path);
+            return;
+        }
         add_lineage(item);
         bytes_used += entry_bytes(item); by_prefix.emplace(key, item.id); entries.emplace(item.id, item);
     }
@@ -453,9 +463,22 @@ struct server_ssd_prompt_cache::impl {
         const uint64_t required = wanted + sizeof(ssd_lineage_record);
         if (required > config.max_bytes) return false;
         const double candidate_priority = candidate.priority;
-        while (bytes_used + lineage_bytes + required > config.max_bytes && !entries.empty()) {
-            auto victim = std::min_element(entries.begin(), entries.end(), [](const auto & a, const auto & b) { return a.second.priority < b.second.priority; });
-            if (victim->second.priority > candidate_priority) return false;
+        uint64_t projected_bytes = bytes_used;
+        std::vector<uint64_t> victims;
+        std::vector<const entry *> ordered;
+        ordered.reserve(entries.size());
+        for (const auto & item : entries) ordered.push_back(&item.second);
+        std::sort(ordered.begin(), ordered.end(), [](const entry * a, const entry * b) { return a->priority < b->priority; });
+        for (const entry * item : ordered) {
+            if (projected_bytes + lineage_bytes + required <= config.max_bytes) break;
+            if (item->priority > candidate_priority) return false;
+            projected_bytes -= entry_bytes(*item);
+            victims.push_back(item->id);
+        }
+        if (projected_bytes + lineage_bytes + required > config.max_bytes) return false;
+        for (const uint64_t id : victims) {
+            const auto victim = entries.find(id);
+            GGML_ASSERT(victim != entries.end());
             aging_clock = std::max(aging_clock, victim->second.priority);
             std::error_code ignored;
             std::filesystem::remove(path_for(victim->first), ignored);
@@ -652,6 +675,11 @@ void server_ssd_prompt_cache::enter(const llama_tokens & tokens, llama_context *
     impl::staged_entry staged;
     staged.metadata = metadata;
     try {
+#if defined(LLAMA_SERVER_SSD_CACHE_TESTING)
+        // Deterministic failure injection for the server integration test.
+        // This is intentionally unavailable in production builds.
+        if (std::getenv("LLAMA_SSD_CACHE_TEST_FAIL_STAGING")) throw std::bad_alloc();
+#endif
         staged.target.resize(metadata.target_size); staged.draft.resize(metadata.draft_size);
     } catch (const std::bad_alloc &) {
         std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -718,3 +746,53 @@ bool server_ssd_prompt_cache::restore(const server_ssd_cache_handle & handle, ll
 
 server_ssd_cache_stats server_ssd_prompt_cache::stats() const { std::lock_guard<std::mutex> lock(impl_->mutex); return impl_->statistics; }
 void server_ssd_prompt_cache::shutdown() { impl_->stop(); }
+
+#if defined(LLAMA_SERVER_SSD_CACHE_TESTING)
+bool server_ssd_prompt_cache::test_admit(const llama_tokens & tokens, uint64_t target_size) {
+    if (tokens.empty() || target_size == 0) return false;
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (!impl_->is_enabled) return false;
+    const auto digest = server_ssd_prefix_digest(tokens);
+    const auto key = prefix_key(uint32_t(tokens.size()), digest);
+    if (impl_->by_prefix.count(key)) return false;
+
+    impl::entry metadata;
+    metadata.id = impl_->next_id++;
+    metadata.parent_id = impl_->nearest_parent(tokens);
+    metadata.n_tokens = uint32_t(tokens.size());
+    metadata.digest = digest;
+    metadata.target_size = target_size;
+    const uint32_t parent_tokens = metadata.parent_id ? impl_->entries.at(metadata.parent_id).n_tokens : 0;
+    metadata.priority = impl_->aging_clock + double(metadata.n_tokens - parent_tokens) /
+        std::max<uint64_t>(1, impl::entry_bytes(metadata));
+    if (!impl_->reserve(metadata)) return false;
+    impl_->entries.emplace(metadata.id, metadata);
+    impl_->by_prefix.emplace(key, metadata.id);
+    impl_->add_lineage(metadata);
+    impl_->persist_lineage();
+    ++impl_->statistics.admissions;
+    impl_->statistics.bytes = impl_->bytes_used + impl_->lineage_bytes;
+    impl_->statistics.entries = impl_->entries.size();
+    impl_->bytes_used += impl::entry_bytes(metadata);
+    impl_->statistics.bytes = impl_->bytes_used + impl_->lineage_bytes;
+    return true;
+}
+
+uint64_t server_ssd_prompt_cache::test_parent_id(const llama_tokens & tokens) const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    const auto found = impl_->by_prefix.find(prefix_key(uint32_t(tokens.size()), server_ssd_prefix_digest(tokens)));
+    return found == impl_->by_prefix.end() ? 0 : impl_->entries.at(found->second).parent_id;
+}
+
+bool server_ssd_prompt_cache::test_record_restore(const llama_tokens & tokens) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    const auto found = impl_->by_prefix.find(prefix_key(uint32_t(tokens.size()), server_ssd_prefix_digest(tokens)));
+    if (found == impl_->by_prefix.end()) return false;
+    auto & item = impl_->entries.at(found->second);
+    ++item.hits;
+    const uint32_t parent_tokens = impl_->retained_ancestor_tokens(item);
+    item.priority = impl_->aging_clock + double((item.n_tokens - parent_tokens) * (item.hits + 1)) /
+        std::max<uint64_t>(1, impl::entry_bytes(item));
+    return true;
+}
+#endif

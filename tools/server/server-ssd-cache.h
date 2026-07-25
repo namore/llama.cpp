@@ -112,6 +112,14 @@ public:
     server_ssd_cache_stats stats() const;
     void shutdown();
 
+#if defined(LLAMA_SERVER_SSD_CACHE_TESTING)
+    // Synthetic metadata-only admission hooks used by the dedicated cache
+    // module test.  They are not part of production builds or server APIs.
+    bool test_admit(const llama_tokens & tokens, uint64_t target_size);
+    uint64_t test_parent_id(const llama_tokens & tokens) const;
+    bool test_record_restore(const llama_tokens & tokens);
+#endif
+
 private:
     struct impl;
     std::unique_ptr<impl> impl_;

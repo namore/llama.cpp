@@ -2,6 +2,71 @@
 
 #include <filesystem>
 #include <fstream>
+#include <cstring>
+
+namespace {
+
+#pragma pack(push, 1)
+struct test_snapshot_header {
+    char magic[8];
+    uint32_t format_version;
+    uint32_t header_size;
+    uint64_t id;
+    uint64_t parent_id;
+    uint8_t model[16];
+    uint8_t adapters[16];
+    uint32_t state_layout_version;
+    uint32_t n_ctx;
+    uint32_t n_batch;
+    uint32_t kv_type;
+    uint32_t n_tokens;
+    uint8_t prefix_digest[16];
+    uint64_t target_size;
+    uint64_t draft_size;
+    uint8_t payload_sha256[32];
+};
+#pragma pack(pop)
+
+static_assert(sizeof(test_snapshot_header) == 148, "test snapshot format must match the fixed cache header");
+
+void write_snapshot(
+        const std::filesystem::path & directory,
+        uint64_t id,
+        uint64_t parent_id,
+        const llama_tokens & tokens,
+        const server_ssd_cache_compatibility & compatibility,
+        uint64_t payload_bytes = 16) {
+    test_snapshot_header header = {};
+    memcpy(header.magic, "LSSDC01", 8);
+    header.format_version = 1;
+    header.header_size = sizeof(header);
+    header.id = id;
+    header.parent_id = parent_id;
+    memcpy(header.model, compatibility.model.bytes.data(), sizeof(header.model));
+    memcpy(header.adapters, compatibility.adapters.bytes.data(), sizeof(header.adapters));
+    header.state_layout_version = compatibility.state_layout_version;
+    header.n_ctx = compatibility.n_ctx;
+    header.n_batch = compatibility.n_batch;
+    header.kv_type = compatibility.kv_type;
+    header.n_tokens = uint32_t(tokens.size());
+    const auto digest = server_ssd_prefix_digest(tokens);
+    memcpy(header.prefix_digest, digest.bytes.data(), sizeof(header.prefix_digest));
+    header.target_size = payload_bytes;
+
+    std::ofstream output(directory / (std::to_string(id) + ".snapshot"), std::ios::binary);
+    output.write(reinterpret_cast<const char *>(&header), sizeof(header));
+    for (uint64_t i = 0; i < payload_bytes; ++i) output.put(0);
+}
+
+server_ssd_cache_config cache_config(const std::filesystem::path & directory, uint64_t max_bytes = 1024 * 1024) {
+    server_ssd_cache_config config;
+    config.directory = directory.string();
+    config.max_bytes = max_bytes;
+    config.prefix_advantage = 1;
+    return config;
+}
+
+} // namespace
 
 int main() {
     const llama_tokens tokens = { 1, 42, -7, 99 };
@@ -37,18 +102,31 @@ int main() {
     server_ssd_cache_config disabled;
     server_ssd_prompt_cache no_cache(disabled, compatibility);
     if (no_cache.enabled()) return 1;
+    if (no_cache.lookup(tokens)) return 1;
 
     const auto directory = std::filesystem::temp_directory_path() / "llama-server-ssd-cache-test";
     std::error_code ignored;
     std::filesystem::remove_all(directory, ignored);
     std::filesystem::create_directories(directory);
+
+    // Model and adapter identities are stable for the same inputs and change
+    // when a compatibility-relevant input changes.
+    const auto identity_file = directory / "identity.gguf";
+    std::ofstream(identity_file) << "one";
+    const auto model_identity = server_ssd_cache_file_identity(identity_file.string());
+    if (!(model_identity == server_ssd_cache_file_identity(identity_file.string()))) return 1;
+    std::ofstream(identity_file, std::ios::trunc) << "a different model";
+    if (model_identity == server_ssd_cache_file_identity(identity_file.string())) return 1;
+    common_adapter_lora_info adapter { identity_file.string(), 1.0f, "", "prefix", nullptr };
+    const auto adapter_identity = server_ssd_cache_adapter_identity({ adapter });
+    if (!(adapter_identity == server_ssd_cache_adapter_identity({ adapter }))) return 1;
+    adapter.scale = 0.5f;
+    if (adapter_identity == server_ssd_cache_adapter_identity({ adapter })) return 1;
+
     {
         // Corrupt entries are ignored and cleaned during startup recovery.
         std::ofstream(directory / "broken.snapshot", std::ios::binary) << "not a snapshot";
-        server_ssd_cache_config config;
-        config.directory = directory.string();
-        config.max_bytes = 1024 * 1024;
-        config.prefix_advantage = 1;
+        const auto config = cache_config(directory);
         server_ssd_prompt_cache first(config, compatibility);
         if (!first.enabled() || std::filesystem::exists(directory / "broken.snapshot")) return 1;
 
@@ -57,13 +135,90 @@ int main() {
         if (second.enabled()) return 1;
     }
     {
-        server_ssd_cache_config config;
-        config.directory = directory.string();
-        config.max_bytes = 1024 * 1024;
-        config.prefix_advantage = 1;
+        const auto config = cache_config(directory);
         server_ssd_prompt_cache after_release(config, compatibility);
         if (!after_release.enabled()) return 1;
     }
+
+    // Recovery accepts a complete published entry, cleans a temporary one,
+    // deduplicates equal prefixes, and retains a child after its payload-only
+    // parent is removed.  The only cache interaction is through lookup.
+    const auto recovery = directory / "recovery";
+    std::filesystem::create_directories(recovery);
+    const llama_tokens parent_tokens = { 1, 2 };
+    const llama_tokens child_tokens = { 1, 2, 3, 4 };
+    write_snapshot(recovery, 1, 0, parent_tokens, compatibility);
+    write_snapshot(recovery, 2, 0, parent_tokens, compatibility); // duplicate payload
+    write_snapshot(recovery, 3, 1, child_tokens, compatibility);
+    std::ofstream(recovery / "interrupted.snapshot.tmp", std::ios::binary) << "partial";
+    {
+        server_ssd_prompt_cache cache(cache_config(recovery), compatibility);
+        if (!cache.enabled() || cache.stats().entries != 2) return 1;
+        if (std::filesystem::exists(recovery / "1.snapshot") == std::filesystem::exists(recovery / "2.snapshot") ||
+            std::filesystem::exists(recovery / "interrupted.snapshot.tmp")) return 1;
+        const auto child = cache.lookup(child_tokens, false);
+        if (!child || child.id != 3 || child.n_tokens != child_tokens.size()) return 1;
+    }
+    std::filesystem::remove(std::filesystem::exists(recovery / "1.snapshot") ? recovery / "1.snapshot" : recovery / "2.snapshot");
+    {
+        server_ssd_prompt_cache cache(cache_config(recovery), compatibility);
+        const auto child = cache.lookup(child_tokens, false);
+        if (!child || child.id != 3) return 1;
+    }
+
+    // Stored files with a mismatched model, configuration, or adapter stack
+    // are cache misses and are removed during startup scanning.
+    const auto incompatible = directory / "incompatible";
+    std::filesystem::create_directories(incompatible);
+    auto wrong_model = compatibility;
+    wrong_model.model.bytes[0] = 1;
+    auto wrong_config = compatibility;
+    wrong_config.n_ctx = 1;
+    auto wrong_adapter = compatibility;
+    wrong_adapter.adapters.bytes[0] = 1;
+    write_snapshot(incompatible, 1, 0, parent_tokens, wrong_model);
+    write_snapshot(incompatible, 2, 0, child_tokens, wrong_config);
+    write_snapshot(incompatible, 3, 0, llama_tokens { 5 }, wrong_adapter);
+    {
+        server_ssd_prompt_cache cache(cache_config(incompatible), compatibility);
+        if (cache.stats().entries != 0) return 1;
+        if (std::filesystem::exists(incompatible / "1.snapshot") || std::filesystem::exists(incompatible / "2.snapshot") || std::filesystem::exists(incompatible / "3.snapshot")) return 1;
+    }
+
+    // Metadata and payloads count together.  Startup recovery removes a
+    // committed file that would exceed the configured total capacity.
+    const auto capacity = directory / "capacity";
+    std::filesystem::create_directories(capacity);
+    write_snapshot(capacity, 1, 0, parent_tokens, compatibility);
+    write_snapshot(capacity, 2, 0, child_tokens, compatibility);
+    const uint64_t one_entry_limit = sizeof(test_snapshot_header) + 16 + 24 + 36;
+    {
+        server_ssd_prompt_cache cache(cache_config(capacity, one_entry_limit), compatibility);
+        if (cache.stats().entries != 1 || cache.stats().bytes > one_entry_limit) return 1;
+    }
+    if (std::filesystem::exists(capacity / "1.snapshot") == std::filesystem::exists(capacity / "2.snapshot")) return 1;
+
+    // Exercise admission policy without a llama_context: the dedicated
+    // module owns deduplication, parent links, byte accounting, and the
+    // observed-use priority that chooses an eviction victim.
+    const auto policy = directory / "policy";
+    std::filesystem::create_directories(policy);
+    const llama_tokens policy_parent = { 10, 11, 12, 13, 14, 15, 16, 17, 18, 19 };
+    auto policy_child = policy_parent;
+    policy_child.insert(policy_child.end(), { 20, 21, 22, 23, 24, 25, 26, 27, 28, 29 });
+    llama_tokens policy_candidate(100, 7);
+    {
+        server_ssd_prompt_cache cache(cache_config(policy, 700), compatibility);
+        if (!cache.test_admit(policy_parent, 100) || cache.test_admit(policy_parent, 100)) return 1;
+        if (!cache.test_admit(policy_child, 100) || cache.test_parent_id(policy_child) == 0) return 1;
+        for (int hit = 0; hit < 100; ++hit) {
+            if (!cache.test_record_restore(policy_child)) return 1;
+        }
+        if (!cache.test_admit(policy_candidate, 100)) return 1;
+        if (cache.lookup(policy_parent, false) || !cache.lookup(policy_child, false) || !cache.lookup(policy_candidate, false)) return 1;
+        if (cache.stats().entries != 2 || cache.stats().evictions != 1 || cache.stats().bytes > 700) return 1;
+    }
+
     std::filesystem::remove_all(directory, ignored);
     return 0;
 }
