@@ -129,6 +129,49 @@ def test_ssd_cache_threshold_and_disabled_regression(tmp_path):
     assert "llamacpp:ssd_cache_lookup_hits_total" in metric_body(cache)
 
 
+def test_ssd_cache_beats_unrestorable_swa_slot_prefix(tmp_path):
+    # A slot save/load restores the model state but not server checkpoints.
+    # tinygemma3's SWA state consequently cannot rewind from the generated
+    # token to the shared prompt prefix.  The SSD state is valid, though, and
+    # must compete against the post-validation (zero) live prefix rather than
+    # the slot's logical LCP.
+    server = ServerPreset.tinygemma3()
+    server.cache_ram = 0
+    server.cache_ssd_dir = str(tmp_path / "ssd-cache")
+    server.cache_ssd_maxsize = 64
+    server.cache_ssd_prefix_advantage = 1
+    server.server_metrics = True
+    slot_save_path = tmp_path / "slots"
+    slot_save_path.mkdir()
+    server.slot_save_path = str(slot_save_path)
+    server.n_predict = 1
+    server.temperature = 0.0
+    server.start()
+
+    prompt = "A saved SWA prefix must be restored from SSD. " * 24
+    first = server.make_request("POST", "/completion", data={
+        "prompt": prompt,
+        "id_slot": 0,
+        "cache_prompt": True,
+    })
+    assert first.status_code == 200
+    wait_for_metric(server, "ssd_cache_admissions_total", 1)
+
+    saved = server.make_request("POST", "/slots/0?action=save", data={"filename": "swa.bin"})
+    assert saved.status_code == 200
+    restored = server.make_request("POST", "/slots/0?action=restore", data={"filename": "swa.bin"})
+    assert restored.status_code == 200
+
+    second = server.make_request("POST", "/completion", data={
+        "prompt": prompt + " Continue from the shared prefix.",
+        "id_slot": 0,
+        "cache_prompt": True,
+    })
+    assert second.status_code == 200
+    assert second.body["timings"]["cache_n"] > 0
+    assert second.body["timings"]["prompt_n"] < first.body["timings"]["prompt_n"]
+
+
 def test_ssd_cache_recovers_only_published_payloads(tmp_path):
     cache_dir = tmp_path / "published"
     server = make_server(cache_dir)

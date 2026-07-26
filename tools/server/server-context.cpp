@@ -216,6 +216,11 @@ struct server_slot {
 
     server_prompt prompt;
 
+    // An SSD prefix is selected only after the live/RAM state has been
+    // validated at prompt start.  A token LCP alone is not sufficient for
+    // hybrid and SWA models: their state may be unable to roll back to it.
+    server_ssd_cache_handle ssd_cache_candidate;
+
     bool prompt_save(server_prompt_cache & prompt_cache) const {
         if (prompt.tokens.size() == 0) {
             return false;
@@ -296,6 +301,7 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         n_prompt_tokens_cache = 0;
+        ssd_cache_candidate = {};
 
         last_nl_pos    = 0;
         generated_text = "";
@@ -1657,40 +1663,28 @@ private:
         }
 
         if (ret) {
-            update_cache = update_cache && (prompt_cache || prompt_cache_ssd);
-
             // cache prompts only for completion tasks
             update_cache = update_cache && task.type == SERVER_TASK_TYPE_COMPLETION;
+
+            const bool text_only = (!spec || ssd_spec_capability.supported) &&
+                !task.tokens.has_media() && !ret->prompt.tokens.has_media();
+
+            // Keep the best SSD candidate until SLOT_STATE_STARTED determines
+            // the amount of live state that is actually restorable.  In
+            // particular, an LCP from an idle slot is not necessarily backed
+            // by usable KV state for hybrid/SWA models.
+            ret->ssd_cache_candidate = text_only && prompt_cache_ssd
+                ? prompt_cache_ssd->lookup(task.tokens.get_text_tokens())
+                : server_ssd_cache_handle {};
+
+            update_cache = update_cache && (prompt_cache || prompt_cache_ssd);
 
             if (update_cache) {
                 SRV_TRC("%s", "updating prompt cache\n");
 
                 const int64_t t_start = ggml_time_us();
 
-                const bool text_only = (!spec || ssd_spec_capability.supported) &&
-                    !task.tokens.has_media() && !ret->prompt.tokens.has_media();
-                const auto ssd = text_only && prompt_cache_ssd ? prompt_cache_ssd->lookup(task.tokens.get_text_tokens()) : server_ssd_cache_handle {};
-                const int n_active = ret->prompt.tokens.get_common_prefix(task.tokens);
-                const int n_ram = prompt_cache ? prompt_cache->best_prefix_length(task.tokens) : 0;
-                const bool use_ssd = ssd && server_ssd_cache_should_restore(
-                    n_active, n_ram, ssd.n_tokens, params_base.cache_ssd_prefix_advantage);
-                if (ssd) {
-                    SRV_TRC("SSD candidate: n_ssd = %u, n_active = %d, n_ram = %d, advantage = %d, selected = %d\n",
-                            ssd.n_tokens, n_active, n_ram, params_base.cache_ssd_prefix_advantage, use_ssd);
-                }
-
-                if (use_ssd) {
-                    const auto text_tokens = task.tokens.get_text_tokens();
-                    llama_tokens prefix(text_tokens.begin(), text_tokens.begin() + ssd.n_tokens);
-                    ret->prompt_clear();
-                    if (prompt_cache_ssd->restore(ssd, ctx_tgt, ctx_dft, spec.get(), ret->id)) {
-                        ret->prompt.tokens = server_tokens(prefix, false);
-                        SRV_INF("restored SSD prompt cache entry %" PRIu64 " (%u tokens)\n", ssd.id, ssd.n_tokens);
-                        SRV_TRC(" - restored %u prompt tokens from SSD cache\n", ssd.n_tokens);
-                    } else {
-                        ret->prompt_clear();
-                    }
-                } else if (prompt_cache) {
+                if (prompt_cache) {
                     ret->prompt_save(*prompt_cache);
                     if (!ret->prompt_load(*prompt_cache, task.tokens)) {
                         ret->prompt_clear();
@@ -3408,6 +3402,34 @@ private:
                                     }
                                 }
                             }
+
+                            // The slot LCP and a RAM-cache prefix are only
+                            // candidates until the checkpoint/SWA validation
+                            // above has completed.  Compare SSD against that
+                            // validated prefix, rather than against a logical
+                            // prefix which may have just been discarded.
+                            if (slot.task->params.cache_prompt && slot.ssd_cache_candidate && prompt_cache_ssd &&
+                                    server_ssd_cache_should_restore(
+                                        n_past, n_past, slot.ssd_cache_candidate.n_tokens,
+                                        params_base.cache_ssd_prefix_advantage)) {
+                                const auto text_tokens = input_tokens.get_text_tokens();
+                                GGML_ASSERT(slot.ssd_cache_candidate.n_tokens < text_tokens.size());
+
+                                const auto ssd = slot.ssd_cache_candidate;
+                                SLT_TRC(slot, "SSD candidate: n_ssd = %u, n_live = %d, advantage = %d, selected = 1\n",
+                                        ssd.n_tokens, n_past, params_base.cache_ssd_prefix_advantage);
+
+                                llama_tokens prefix(text_tokens.begin(), text_tokens.begin() + ssd.n_tokens);
+                                slot.prompt_clear();
+                                if (prompt_cache_ssd->restore(ssd, ctx_tgt, ctx_dft, spec.get(), slot.id)) {
+                                    slot.prompt.tokens = server_tokens(prefix, false);
+                                    n_past = ssd.n_tokens;
+                                    SRV_INF("restored SSD prompt cache entry %" PRIu64 " (%u tokens)\n", ssd.id, ssd.n_tokens);
+                                    SLT_TRC(slot, " - restored %u prompt tokens from SSD cache\n", ssd.n_tokens);
+                                }
+                            }
+                            slot.ssd_cache_candidate = {};
+
                         }
 
                         // [TAG_PROMPT_LOGITS]
