@@ -175,12 +175,6 @@ struct common_speculative_impl {
     virtual common_speculative_ssd_state_capability ssd_state_capability() const { return {}; }
     virtual bool capture_ssd_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual bool restore_ssd_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) { return false; }
-
-    // true if this implementation requires the target context to extract post-norm embeddings
-    virtual bool need_embd() const = 0;
-
-    // true if this implementation requires the target context to extract pre-norm embeddings
-    virtual bool need_embd_nextn() const { return false; }
 };
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -1793,13 +1787,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return common_speculative_mtp_ssd_state_restore(uint32_t(n_embd), data, pending_h[seq_id]);
     }
 
-    bool need_embd() const override {
-        return false;
-    }
-
-    bool need_embd_nextn() const override {
-        return true;
-    }
 };
 
 // state of self-speculation (simple implementation, not ngram-map)

@@ -1,126 +1,242 @@
-# llama.cpp
+# Persistent SSD prompt cache with Lemonade on Strix Halo / Linux
 
-![llama](https://raw.githubusercontent.com/ggml-org/llama.brand/refs/heads/master/cover/llama-cpp/cover-llama-cpp-dark.svg)
+This branch adds a persistent, SSD-backed prompt cache to `llama-server`. It is
+intended to run behind Lemonade (`lemond`) on a Linux Strix Halo machine using
+the Vulkan backend. Lemonade continues to manage models and serve its normal
+OpenAI-compatible API; it launches this branch's `llama-server` executable.
 
-<div align="center">
+The cache saves compatible prompt/KV state under `/models/cache`, so repeated
+requests can reuse long prompt prefixes after model or service restarts.
 
-<b>LLM inference in C/C++</b>
+## What this guide installs
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Release](https://img.shields.io/github/v/release/ggml-org/llama.cpp?filter=v*)](https://github.com/ggml-org/llama.cpp/releases?q=tag:v0)
-[![Nightly](https://img.shields.io/github/v/release/ggml-org/llama.cpp?label=nightly)](https://github.com/ggml-org/llama.cpp/releases)
-[![Server](https://github.com/ggml-org/llama.cpp/actions/workflows/server.yml/badge.svg)](https://github.com/ggml-org/llama.cpp/actions/workflows/server.yml)
-[![Docker](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/docker.yml?label=Docker)](https://github.com/ggml-org/llama.cpp/actions/workflows/docker.yml)
-[![Winget](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/winget.yml?label=Winget)](https://github.com/ggml-org/llama.cpp/actions/workflows/winget.yml)
+The setup deliberately separates the source checkout, build output, service,
+and cache:
 
-[manifesto](https://github.com/ggml-org/llama.cpp/discussions/205) / [ggml](https://github.com/ggml-org/ggml) / [ops](https://github.com/ggml-org/llama.cpp/blob/master/docs/ops.md) / [maintainer PRs](https://github.com/ggml-org/llama.cpp/issues?q=is%3Apr%20is%3Aopen%20draft%3AFalse%20(author%3Argerganov%20OR%20author%3AKitaitiMakoto%20OR%20author%3Adanbev%20OR%20author%3Aaldehir%20OR%20author%3Amax-krasnyansky%20OR%20author%3ACISC%20OR%20author%3Aggerganov%20OR%20author%3Aam17an%20OR%20author%3Abartowski1182%20OR%20author%3Ahipudding%20OR%20author%3AServeurpersoCom%20OR%20author%3Apwilkin%20OR%20author%3Areeselevine%20OR%20author%3Angxson%20OR%20author%3Ajeffbolznv%20OR%20author%3A0cc4m%20OR%20author%3Aangt%20OR%20author%3AIMbackK%20OR%20author%3Aarthw%20OR%20author%3AJohannesGaessler%20OR%20author%3AORippler%20OR%20author%3Aruixiang63%20OR%20author%3Axctan%20OR%20author%3Aallozaur%20OR%20author%3Ayomaytk%20OR%20author%3Aaendk%20OR%20author%3Agaugarg-nv%20OR%20author%3Ataronaeo%20OR%20author%3Aforforever73%20OR%20author%3Alhez%20OR%20author%3Anetrunnereve%20OR%20author%3Afairydreaming)%20sort%3Aupdated-desc) / [compile times](https://github.com/ggml-org/llama.cpp-dev/blob/master/README-compile-times.md) / [lib llama API](https://github.com/ggml-org/llama.cpp/issues/9289) / [llama-server REST API](https://github.com/ggml-org/llama.cpp/issues/9291)
+| Path | Owner / purpose |
+| --- | --- |
+| `~/src/llama.cpp` | Your source checkout; edit and pull here. |
+| `/srv/lemonade/llama-cpp-ssd` | Vulkan build output; owned by your login user and readable by `lemond`. |
+| `/models/cache` | Persistent prompt cache; keep this on a ZFS dataset excluded from automatic snapshots. |
+| `/var/lib/lemonade` | Lemonade's own state; do not put the SSD cache here if it is snapshotted. |
 
-</div>
+`lemond` runs as the `lemonade` system user. It needs to execute the built
+server and read the shared libraries, while your normal user needs to rebuild
+them. The one-time setup below arranges that without exposing your home
+directory to the service.
 
-## Quick start
+## Prerequisites
 
-A few options to get `llama.cpp` installed on your machine:
+- Linux on AMD Strix Halo with a working Vulkan driver.
+- Lemonade 11.6 or later installed as the `lemond.service` system service.
+- A ZFS-backed `/models/cache` that is excluded from your automatic snapshot
+  policy. Verify the dataset policy if you use `zfs-auto-snapshot`:
 
-- Visit https://llama.app and follow the instructions
-- Run with Docker - see our [Docker documentation](docs/docker.md)
-- Download pre-built binaries from the [releases page](https://github.com/ggml-org/llama.cpp/releases)
-- Build from source by cloning this repository - check out [our build guide](docs/build.md)
+  ```bash
+  zfs get com.sun:auto-snapshot "$(findmnt -no SOURCE -T /models)"
+  ```
 
-Once installed:
+- Enough free space for the model and cache. The commands below cap the cache
+  at 128 GiB.
 
-```sh
-# Download and run a model directly from Hugging Face
-llama cli -hf ggml-org/Qwen3.5-0.8B-GGUF
+## 1. One-time system setup
 
-# Launch OpenAI-compatible API server
-llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
+Run this block once as your normal login user. It contains all commands that
+need `sudo`; subsequent rebuilds do not need it.
+
+```bash
+sudo apt update
+sudo apt install -y acl build-essential ccache cmake git glslc libvulkan-dev ninja-build pkg-config
+
+# A service-visible build directory.  The setgid bit keeps generated files in
+# the lemonade group, while your user remains the directory owner.
+sudo install -d -o "$USER" -g lemonade -m 2775 /srv/lemonade/llama-cpp-ssd
+
+# The cache belongs to your storage layout.  Give only the lemond account
+# explicit access, including access inherited by files it creates later.
+sudo install -d -o "$USER" -g "$(id -gn)" -m 0775 /models/cache
+sudo setfacl -m u:lemonade:rwx,d:u:lemonade:rwx /models/cache
+
+# Lemonade should already be enabled after package installation.  Start it now
+# so its CLI can update the live configuration later in this guide.
+sudo systemctl enable --now lemond
 ```
 
-<table align="center">
-    <tr>
-        <td align="center" width=50%>
-            <img width="1310" height="888" alt="VLM session with `llama cli`" src="https://github.com/user-attachments/assets/88726b48-1713-48aa-a525-95a02e78afc4" />
-            <i>VLM session with <b>llama cli</b></i>
-        </td>
-        <td align="center">
-            <img width="1392" height="958" alt="Built-in web UI against `llama serve` running Qwen 3.6" src="https://github.com/user-attachments/assets/b402f972-2e32-4def-8771-8d849f08cf2e" />
-            <i>Built-in web UI against <b>llama serve</b></i>
-        </td>
-    </tr>
-<table>
+Confirm the service account can use both locations:
 
-## Description
+```bash
+sudo -u lemonade test -r /models/cache
+sudo -u lemonade test -w /models/cache
+sudo -u lemonade test -x /srv/lemonade/llama-cpp-ssd
+```
 
-The main goal of `llama.cpp` is to enable LLM (and VLM) inference with minimal setup and state-of-the-art performance on
-a wide range of hardware - locally and in the cloud.
+Do not build into `/home` and then point `lemond` at that build: the packaged
+service uses `ProtectHome=yes`, so it cannot access home directories.
 
-- Plain C/C++ implementation without any dependencies
-- Apple silicon is a first-class citizen - optimized via ARM NEON, Accelerate and Metal frameworks
-- AVX, AVX2, AVX512 and AMX support for x86 architectures
-- RVV, ZVFH, ZFH, ZICBOP and ZIHINTPAUSE support for RISC-V architectures
-- 1.5-bit, 2-bit, 3-bit, 4-bit, 5-bit, 6-bit, and 8-bit integer quantization for faster inference and reduced memory use
-- Custom CUDA kernels for running LLMs on NVIDIA GPUs (support for AMD GPUs via HIP and Moore Threads GPUs via MUSA)
-- Vulkan and SYCL backend support
-- CPU+GPU hybrid inference to partially accelerate models larger than the total VRAM capacity
+## 2. Clone this branch
 
-The `llama.cpp` project is build on top of the [ggml](https://github.com/ggml-org/ggml) library.
+This local branch has no GitHub fork remote configured yet. Replace the
+placeholder below with the GitHub URL of a fork that contains
+`feature/ssd-prompt-cache` before publishing or using this guide remotely.
 
-## Supported backends
+```bash
+export LLAMA_CPP_SSD_FORK_URL='https://github.com/<YOUR-GITHUB-USER>/llama.cpp-ssd-cache.git'
 
-| Backend | Target devices |
-| --- | --- |
-| [BLAS](docs/build.md#blas-build) | All |
-| [BLIS](docs/backend/BLIS.md) | All |
-| [CANN](docs/build.md#cann) | Ascend NPU |
-| [CUDA](docs/build.md#cuda) | Nvidia GPU |
-| [HIP](docs/build.md#hip) | AMD GPU |
-| [Hexagon [In Progress]](docs/backend/snapdragon/README.md) | Snapdragon |
-| [IBM zDNN](docs/backend/zDNN.md) | IBM Z & LinuxONE |
-| [MUSA](docs/build.md#musa) | Moore Threads GPU |
-| [Metal](docs/build.md#metal-build) | Apple Silicon |
-| [OpenCL](docs/backend/OPENCL.md) | Adreno GPU |
-| [OpenVINO [In Progress]](docs/backend/OPENVINO.md) | Intel CPUs, GPUs, and NPUs |
-| [RPC](https://github.com/ggml-org/llama.cpp/tree/master/tools/rpc) | All |
-| [SYCL](docs/backend/SYCL.md) | Intel GPU |
-| [VirtGPU](docs/backend/VirtGPU.md) | VirtGPU APIR |
-| [Vulkan](docs/build.md#vulkan) | GPU |
-| [WebGPU](docs/build.md#webgpu) | All |
-| [ZenDNN](docs/build.md#zendnn) | AMD CPU |
+mkdir -p "$HOME/src"
+git clone --branch feature/ssd-prompt-cache "$LLAMA_CPP_SSD_FORK_URL" "$HOME/src/llama.cpp"
+cd "$HOME/src/llama.cpp"
+```
 
-## Documentation
+If you already cloned the repository, use that checkout instead:
 
-#### Tools
+```bash
+cd /path/to/llama.cpp
+git switch feature/ssd-prompt-cache
+```
 
-- [cli](tools/cli/README.md)
-- [completion](tools/completion/README.md)
-- [server](tools/server/README.md)
-- [GBNF grammars](grammars/README.md)
+## 3. Build the Vulkan server in the service-visible directory
 
-#### Development
+The build directory is intentionally `/srv/lemonade/llama-cpp-ssd`. Building
+there gives `llama-server` a runtime library path that `lemond` can use, while
+you can rebuild it normally as your own user.
 
-- [How to build](docs/build.md)
-- [Running on Docker](docs/docker.md)
-- [Build on Android](docs/android.md)
-- [Multi-GPU usage](docs/multi-gpu.md)
-- [Performance troubleshooting](docs/development/token_generation_performance_tips.md)
-- [GGML tips & tricks](https://github.com/ggml-org/llama.cpp/wiki/GGML-Tips-&-Tricks)
-- [XCFramework](docs/xcframework.md)
-- [Completions](docs/completions.md)
-- [Models](docs/models.md)
-- [Release process](docs/release.md)
+```bash
+cmake -S "$HOME/src/llama.cpp" -B /srv/lemonade/llama-cpp-ssd -G Ninja \
+  -DGGML_VULKAN=ON \
+  -DLLAMA_BUILD_SERVER=ON \
+  -DLLAMA_BUILD_TESTS=OFF \
+  -DLLAMA_BUILD_UI=OFF
 
-## Contributing
+cmake --build /srv/lemonade/llama-cpp-ssd --target llama-server --parallel "$(nproc)"
 
-- Contributors can open PRs
-- Collaborators will be invited based on contributions
-- Maintainers can push to branches in the `llama.cpp` repo and merge PRs into the `master` branch
-- Any help with managing issues, PRs and projects is very appreciated!
-- Read the [CONTRIBUTING.md](CONTRIBUTING.md) for more information
+/srv/lemonade/llama-cpp-ssd/bin/llama-server --version
+/srv/lemonade/llama-cpp-ssd/bin/llama-server --help | grep -- '--cache-ssd'
+```
 
-## Acknowledgements
+`LLAMA_BUILD_UI=OFF` avoids building llama.cpp's embedded web UI because
+Lemonade provides the UI. It also keeps this deployment free of Node.js build
+requirements.
 
-- [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) - Single-header HTTP server, used by `llama-server` - MIT license
-- [nothings/stb](https://github.com/nothings/stb) - Single-header image format decoder, used by multimodal subsystem - Public domain
-- [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
-- [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
-- [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
+## 4. Configure Lemonade
+
+Use the **executable path**, not its containing directory. Lemonade 11.6
+expects the explicit executable path for a custom binary.
+
+```bash
+lemonade config set llamacpp.backend=vulkan
+lemonade config set llamacpp.vulkan_bin=/srv/lemonade/llama-cpp-ssd/bin/llama-server
+lemonade config set 'llamacpp.vulkan_args=--cache-ssd-dir /models/cache --cache-ssd-maxsize 131072'
+```
+
+The final argument means:
+
+- `--cache-ssd-dir /models/cache` — persist prompt-state files outside the
+  Lemonade state dataset.
+- `--cache-ssd-maxsize 131072` — retain at most 128 GiB of entries.
+
+Always restart `lemond` after changing its custom binary or arguments:
+
+```bash
+sudo systemctl restart lemond
+sudo systemctl status lemond --no-pager
+```
+
+Verify the active configuration:
+
+```bash
+curl -sS http://127.0.0.1:13305/v1/params | jq '.llamacpp'
+```
+
+The expected values include:
+
+```json
+{
+  "backend": "vulkan",
+  "vulkan_bin": "/srv/lemonade/llama-cpp-ssd/bin/llama-server",
+  "vulkan_args": "--cache-ssd-dir /models/cache --cache-ssd-maxsize 131072"
+}
+```
+
+Load a GGUF model from the Lemonade GUI or CLI. The first compatible prompt
+fills the SSD cache; later requests with a matching prefix can restore it.
+
+## Routine update and rebuild
+
+After the one-time setup, rebuilding is just:
+
+```bash
+cd "$HOME/src/llama.cpp"
+git pull --ff-only
+
+cmake -S . -B /srv/lemonade/llama-cpp-ssd -G Ninja \
+  -DGGML_VULKAN=ON \
+  -DLLAMA_BUILD_SERVER=ON \
+  -DLLAMA_BUILD_TESTS=OFF \
+  -DLLAMA_BUILD_UI=OFF
+cmake --build /srv/lemonade/llama-cpp-ssd --target llama-server --parallel "$(nproc)"
+
+# Required: make lemond discard any old process and launch the rebuilt binary.
+sudo systemctl restart lemond
+```
+
+No files need to be copied after a rebuild: Lemonade launches the binary
+directly from `/srv/lemonade/llama-cpp-ssd/bin`.
+
+## Troubleshooting
+
+### `Failed to execute: /srv/.../bin`
+
+`llamacpp.vulkan_bin` was configured as a directory. Set it to the executable:
+
+```bash
+lemonade config set llamacpp.vulkan_bin=/srv/lemonade/llama-cpp-ssd/bin/llama-server
+sudo systemctl restart lemond
+```
+
+### `llama-server failed to start`
+
+Check that the staged executable resolves all libraries and that the service
+can run it:
+
+```bash
+ldd /srv/lemonade/llama-cpp-ssd/bin/llama-server
+sudo -u lemonade /srv/lemonade/llama-cpp-ssd/bin/llama-server --version
+sudo journalctl -u lemond -n 200 --no-pager
+```
+
+### Lemonade reports `Permission denied` while scanning `/models`
+
+Every model directory that Lemonade scans must be readable and traversable by
+the `lemonade` user. Fix only the directory named in the log, for example:
+
+```bash
+sudo setfacl -m u:lemonade:rx /models/some-model/.private-directory
+sudo systemctl restart lemond
+```
+
+For a model that is not discovered, ensure its parent directories are
+traversable and the `.gguf` file is readable by `lemonade`.
+
+### Cache is not being used
+
+The cache is intentionally conservative. Entries are reused only when model,
+context, KV layout, adapters, and prompt-prefix compatibility checks pass.
+Inspect the server logs while making two equivalent long-prompt requests:
+
+```bash
+sudo journalctl -u lemond -f
+```
+
+Do not delete `/models/cache` while a model is loaded. To clear the cache,
+unload models or stop Lemonade first, remove only the cache contents you mean
+to discard, then restart `lemond`.
+
+## Revert to Lemonade's bundled server
+
+```bash
+lemonade config set llamacpp.vulkan_bin=builtin
+lemonade config set llamacpp.vulkan_args=''
+sudo systemctl restart lemond
+```
+
+The SSD cache files in `/models/cache` remain until you explicitly remove them.

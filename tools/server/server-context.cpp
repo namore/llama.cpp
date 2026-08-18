@@ -331,7 +331,6 @@ struct server_slot {
     void reset() {
         SLT_DBG(*this, "%s", "\n");
 
-        n_prompt_tokens_cache = 0;
         ssd_cache_candidate = {};
         spec_is_replay = false;
 
@@ -1630,7 +1629,7 @@ private:
             update_cache = update_cache && task.type == SERVER_TASK_TYPE_COMPLETION;
 
             const bool text_only = (!spec || ssd_spec_capability.supported) &&
-                !task.tokens.has_media() && !ret->prompt.tokens.has_media();
+                !task.tokens.has_mtmd && !ret->prompt.tokens.has_mtmd;
 
             // Keep the best SSD candidate until SLOT_STATE_STARTED determines
             // the amount of live state that is actually restorable.  In
@@ -4020,7 +4019,7 @@ private:
         // A prompt state is stable only after post-decode has completed.
         if (prompt_cache_ssd && (!spec || ssd_spec_capability.supported)) {
             for (auto & slot : slots) {
-                if (slot.is_processing() && !slot.prompt.tokens.has_media() && !slot.prompt.tokens.empty()) {
+                if (slot.is_processing() && !slot.prompt.tokens.has_mtmd && !slot.prompt.tokens.empty()) {
                     prompt_cache_ssd->enter(slot.prompt.tokens.get_text_tokens(), ctx_tgt, ctx_dft, spec.get(), slot.id);
                 }
             }
