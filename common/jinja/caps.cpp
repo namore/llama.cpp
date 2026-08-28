@@ -18,6 +18,12 @@ namespace jinja {
 using caps_json_fn = std::function<json()>;
 using caps_analyze_fn = std::function<void(bool, value &, value &)>;
 
+void caps_apply_preserve_reasoning(jinja::context & ctx, bool enabled) {
+    ctx.set_val("preserve_thinking",         mk_val<value_bool>(enabled));
+    ctx.set_val("clear_thinking",            mk_val<value_bool>(!enabled));
+    ctx.set_val("truncate_history_thinking", mk_val<value_bool>(!enabled));
+}
+
 static void caps_try_execute(jinja::program & prog,
                              const caps_json_fn & messages_fn,
                              const caps_json_fn & tools_fn,

@@ -456,6 +456,7 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  -nkvo, --no-kv-offload <0|1>                (default: %s)\n", join(cmd_params_defaults.no_kv_offload, ",").c_str());
     printf("  -fa, --flash-attn <on|off|auto>             (default: %s)\n", join(transform_to_str(cmd_params_defaults.flash_attn, llama_flash_attn_type_name), ",").c_str());
     printf("  -dev, --device <dev0/dev1/...>              (default: auto)\n");
+    printf("  -lm, --load-mode <auto|none|mmap|dio>       (default: auto)\n");
     printf("  -mmp, --mmap <0|1>                          (default: %s)\n", join(cmd_params_defaults.use_mmap, ",").c_str());
     printf("  -dio, --direct-io <0|1>                     (default: %s)\n", join(cmd_params_defaults.use_direct_io, ",").c_str());
     printf("  -embd, --embeddings <0|1>                   (default: %s)\n", join(cmd_params_defaults.embeddings, ",").c_str());
@@ -788,6 +789,25 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                     break;
                 }
                 params.flash_attn.insert(params.flash_attn.end(), types.begin(), types.end());
+            } else if (arg == "-lm" || arg == "--load-mode") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                const std::string mode(argv[i]);
+                if (mode == "auto" || mode == "mmap") {
+                    params.use_mmap.push_back(true);
+                    params.use_direct_io.push_back(false);
+                } else if (mode == "none") {
+                    params.use_mmap.push_back(false);
+                    params.use_direct_io.push_back(false);
+                } else if (mode == "dio") {
+                    params.use_mmap.push_back(false);
+                    params.use_direct_io.push_back(true);
+                } else {
+                    invalid_param = true;
+                    break;
+                }
             } else if (arg == "-mmp" || arg == "--mmap") {
                 if (++i >= argc) {
                     invalid_param = true;

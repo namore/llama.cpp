@@ -118,6 +118,12 @@ int main(void) {
     argv = {"binary_name", "--no-mmap"};
     assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
 
+    argv = {"binary_name", "--load-mode", "invalid"};
+    assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SERVER));
+
+    argv = {"binary_name", "--reasoning-preserve"};
+    assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_EMBEDDING));
+
 
     printf("test-arg-parser: test valid usage\n\n");
 
@@ -132,6 +138,63 @@ int main(void) {
     argv = {"binary_name", "--verbose"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.verbosity > 1);
+
+    {
+        common_params server_params;
+        assert(server_params.webui == true);
+
+        argv = {"binary_name", "--no-ui"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), server_params, LLAMA_EXAMPLE_SERVER));
+        assert(server_params.webui == false);
+
+        argv = {"binary_name", "--reasoning-preserve"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), server_params, LLAMA_EXAMPLE_SERVER));
+        assert(server_params.default_template_kwargs.at("preserve_reasoning") == "true");
+
+        argv = {"binary_name", "--no-reasoning-preserve"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), server_params, LLAMA_EXAMPLE_SERVER));
+        assert(server_params.default_template_kwargs.at("preserve_reasoning") == "false");
+    }
+
+    {
+        common_params server_params;
+
+        argv = {"binary_name", "--load-mode", "none"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), server_params, LLAMA_EXAMPLE_SERVER));
+        assert(server_params.use_mmap == false);
+        assert(server_params.use_mlock == false);
+        assert(server_params.use_direct_io == false);
+
+        argv = {"binary_name", "--load-mode", "mmap"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), server_params, LLAMA_EXAMPLE_SERVER));
+        assert(server_params.use_mmap == true);
+        assert(server_params.use_mlock == false);
+        assert(server_params.use_direct_io == false);
+
+        argv = {"binary_name", "--load-mode", "mlock"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), server_params, LLAMA_EXAMPLE_SERVER));
+        assert(server_params.use_mmap == false);
+        assert(server_params.use_mlock == true);
+        assert(server_params.use_direct_io == false);
+
+        argv = {"binary_name", "--load-mode", "mmap+mlock"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), server_params, LLAMA_EXAMPLE_SERVER));
+        assert(server_params.use_mmap == true);
+        assert(server_params.use_mlock == true);
+        assert(server_params.use_direct_io == false);
+
+        argv = {"binary_name", "--load-mode", "dio"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), server_params, LLAMA_EXAMPLE_SERVER));
+        assert(server_params.use_mmap == false);
+        assert(server_params.use_mlock == false);
+        assert(server_params.use_direct_io == true);
+
+        argv = {"binary_name", "--load-mode", "auto"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), server_params, LLAMA_EXAMPLE_SERVER));
+        assert(server_params.use_mmap == true);
+        assert(server_params.use_mlock == false);
+        assert(server_params.use_direct_io == false);
+    }
 
     argv = {"binary_name", "-m", "abc.gguf", "--predict", "6789", "--batch-size", "9090"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
